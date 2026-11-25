@@ -19,3 +19,5 @@ converter_config.json
 ids.json
 requirements-tools.txt
 tests/
+# Local docs (not tracked)
+docs/
