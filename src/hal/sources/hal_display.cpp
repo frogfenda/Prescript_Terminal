@@ -324,16 +324,6 @@ void HAL_Sprite_Clear()
     textSprite.fillSprite(TFT_BLACK);
 }
 
-bool HAL_Sprite_ReadRawRow(uint16_t y, uint8_t *data, size_t byte_count)
-{
-    if (!data || y >= HAL_Get_Screen_Height()) return false;
-    const size_t row_bytes = (size_t)HAL_Get_Screen_Width() * sizeof(uint16_t);
-    const uint8_t *sprite = (const uint8_t *)textSprite.getPointer();
-    if (!sprite) return false;
-    memcpy(data, sprite + (size_t)y * row_bytes, min(byte_count, row_bytes));
-    return true;
-}
-
 uint16_t HAL_Get_Screen_Width()
 {
     return HAL::DisplayConfig::LOGICAL_WIDTH;

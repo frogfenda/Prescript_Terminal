@@ -5,6 +5,7 @@
 #include "sys/storage/sys_usb_mode.h"
 
 #include <esp_timer.h>
+#include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -18,10 +19,18 @@ namespace
     uint16_t s_intervalHistogram[64];
     bool s_emblemHeld = false, s_menuTransition = false;
     int64_t s_menuStartUs = 0, s_menuPreviousUs = 0;
-    uint32_t s_menuFrames = 0, s_menuMaxIntervalUs = 0, s_menuMaxComposeUs = 0;
-    uint64_t s_menuComposeUs = 0;
-    constexpr int MenuTransitionMs = 600;
-    constexpr int MenuLiftPixels = 6;
+    uint32_t s_menuFrames = 0, s_fadeFrames = 0, s_menuMaxIntervalUs = 0;
+    constexpr int EmblemFadeMs = 250, MenuEntranceMs = UIMenuEntrance::DurationMs;
+    UIBoot::MenuEntrance s_entrance;
+    uint32_t s_entranceSeed = 0;
+    float s_entranceMs = -1;
+    UIMenuEntrance::RopeGrowth s_ropeGrowth[2];
+
+    float EntranceProgress(float milliseconds, float start, float end)
+    {
+        const float t = fmaxf(0, fminf(1, (milliseconds-start)/(end-start)));
+        return t*t*t*(t*(t*6-15)+10);
+    }
 
     void Paint(void *)
     {
@@ -149,66 +158,77 @@ namespace UIBoot
         s_emblemHeld = false;
         s_menuTransition = true;
         s_menuStartUs = s_menuPreviousUs = 0;
-        s_menuFrames = s_menuMaxIntervalUs = s_menuMaxComposeUs = 0;
-        s_menuComposeUs = 0;
+        s_menuFrames = s_fadeFrames = s_menuMaxIntervalUs = 0;
+        s_entrance = MenuEntrance(0);
+        s_entranceSeed = esp_random();
+        s_entranceMs = -1;
+        for (unsigned strand=0; strand<2; ++strand)
+            s_ropeGrowth[strand] = UIMenuEntrance::Rope(s_entranceSeed,strand,-1);
     }
 
     bool MenuTransitionActive() { return s_menuTransition; }
-    void CancelMenuTransition() { s_menuTransition = false; }
-
-    void CompositeMenuFrame()
+    void CancelMenuTransition() { s_menuTransition = false; s_entrance = MenuEntrance(); }
+    MenuEntrance GetMenuEntrance() { return s_entrance; }
+    UIMenuEntrance::Span GetLineGrowth(uint32_t key)
     {
-        if (!s_menuTransition) return;
+        if (s_menuTransition) return UIMenuEntrance::Line(s_entranceSeed,key,s_entranceMs);
+        const UIMenuEntrance::Span full = {0,1,true};
+        return full;
+    }
+    UIMenuEntrance::RopeGrowth GetRopeGrowth(unsigned strand) { return s_ropeGrowth[strand]; }
+    float GetMenuTextAlpha(uint32_t key)
+    {
+        return s_menuTransition ? UIMenuEntrance::Text(s_entranceSeed,key,s_entranceMs) : 1;
+    }
+
+    bool DrawMenuBackdrop()
+    {
+        if (!s_menuTransition) return false;
         const int64_t now = esp_timer_get_time();
         if (!s_menuStartUs) s_menuStartUs = now;
-        if (s_menuPreviousUs)
+        if (s_menuPreviousUs && now-s_menuStartUs > EmblemFadeMs*1000)
             s_menuMaxIntervalUs = max(s_menuMaxIntervalUs, (uint32_t)(now-s_menuPreviousUs));
         s_menuPreviousUs = now;
         const int64_t elapsed = now-s_menuStartUs;
-        if (elapsed >= MenuTransitionMs*1000)
+        if (elapsed >= (EmblemFadeMs+MenuEntranceMs)*1000)
         {
-            // Leave this freshly drawn menu untouched, including its bottom rows.
             s_menuTransition = false;
-            Serial.printf("[开机衔接] 帧=%lu，时长=%.2fms，最大帧间隔=%.2fms，合成平均=%.2fms，峰值=%.2fms。\n",
-                          (unsigned long)s_menuFrames, elapsed*.001,
-                          s_menuMaxIntervalUs*.001, s_menuFrames ? s_menuComposeUs*.001/s_menuFrames : 0,
-                          s_menuMaxComposeUs*.001);
-            return;
+            s_entrance = MenuEntrance();
+            Serial.printf("[开机衔接] 图标淡出=%lu帧，菜单入场=%lu帧，入场耗时=%.2fms，最大帧间隔=%.2fms，红绳起点=%u/%u。\n",
+                          (unsigned long)s_fadeFrames, (unsigned long)s_menuFrames,
+                          elapsed*.001-EmblemFadeMs, s_menuMaxIntervalUs*.001,
+                          s_ropeGrowth[0].count,s_ropeGrowth[1].count);
+            return false;
         }
-        const float t = elapsed / (MenuTransitionMs*1000.0f);
-        const float eased = t*t*t*(t*(t*6-15)+10);
-        const unsigned amount = (unsigned)(eased*256+.5f), inverse = 256-amount;
-        const int lift = (int)(MenuLiftPixels*(1-eased)+.5f);
-        uint16_t menuRow[UIBootArtwork::Width], emblemRow[UIBootArtwork::Width];
-        const UIBootArtwork::Frame finalFrame = {UIBootArtwork::FrameCount-1};
-        // Bottom to top keeps the source rows intact while the menu rises into place.
-        // Only two stack rows are used; neither a second screen nor a frozen menu.
-        for (int y=UIBootArtwork::Height-1; y>=0; --y)
+        if (elapsed >= EmblemFadeMs*1000)
         {
-            if (y >= lift)
-            {
-                if (!HAL_Sprite_ReadRawRow(y-lift, reinterpret_cast<uint8_t *>(menuRow), sizeof(menuRow)))
-                {
-                    s_menuTransition = false;
-                    return;
-                }
-            }
-            else memset(menuRow, 0, sizeof(menuRow));
-            UIBootArtwork::RenderRow(finalFrame, y, emblemRow);
+            const float ms = s_entranceMs = elapsed*.001f-EmblemFadeMs;
+            s_entrance.frame = UIMenuEntrance::Progress(ms,0,UIMenuEntrance::FrameEndMs);
+            s_entrance.rope = UIMenuEntrance::Progress(ms,0,UIMenuEntrance::RopeEndMs);
+            s_entrance.outline = s_entrance.frame;
+            s_entrance.fill = UIMenuEntrance::Progress(ms,UIMenuEntrance::FillStartMs,UIMenuEntrance::FillEndMs);
+            s_entrance.text = UIMenuEntrance::Progress(ms,UIMenuEntrance::TextStartMs,MenuEntranceMs);
+            for (unsigned strand=0; strand<2; ++strand)
+                s_ropeGrowth[strand] = UIMenuEntrance::Rope(s_entranceSeed,strand,ms);
+            ++s_menuFrames;
+            return false;
+        }
+        ++s_fadeFrames;
+        const unsigned brightness = (unsigned)((1-EntranceProgress(elapsed*.001f,0,EmblemFadeMs))*64+.5f);
+        uint16_t row[UIBootArtwork::Width];
+        const UIBootArtwork::Frame finalFrame = {UIBootArtwork::FrameCount-1};
+        for (int y=0; y<UIBootArtwork::Height; ++y)
+        {
+            UIBootArtwork::RenderRow(finalFrame,y,row);
             for (int x=0; x<UIBootArtwork::Width; ++x)
             {
-                const uint16_t raw = menuRow[x], menu = (raw>>8)|(raw<<8), emblem = emblemRow[x];
-                const unsigned red = ((menu>>11)*amount+(emblem>>11)*inverse)>>8;
-                const unsigned green = (((menu>>5)&63)*amount+((emblem>>5)&63)*inverse)>>8;
-                const unsigned blue = ((menu&31)*amount+(emblem&31)*inverse)>>8;
-                const uint16_t color = (red<<11)|(green<<5)|blue;
-                menuRow[x] = (color>>8)|(color<<8);
+                if (!row[x]) continue;
+                const uint16_t color = ((((row[x]&0xf81f)*brightness)>>6)&0xf81f) |
+                                       ((((row[x]&0x07e0)*brightness)>>6)&0x07e0);
+                row[x] = (color>>8)|(color<<8);
             }
-            HAL_Sprite_CopyRawRow(y, reinterpret_cast<const uint8_t *>(menuRow), sizeof(menuRow));
+            HAL_Sprite_CopyRawRow(y,reinterpret_cast<const uint8_t *>(row),sizeof(row));
         }
-        const uint32_t composeUs = esp_timer_get_time()-now;
-        ++s_menuFrames;
-        s_menuComposeUs += composeUs;
-        s_menuMaxComposeUs = max(s_menuMaxComposeUs, composeUs);
+        return true;
     }
 }

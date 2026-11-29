@@ -10,6 +10,11 @@
 
 namespace UIFrame {
 
+/** 入场时按固定随机计划从线内向两端生长；普通调用从两端延伸。progress=1 与普通绘制一致。 */
+void DrawGrowingLine(int x0, int y0, int x1, int y1, uint16_t color, float progress);
+void DrawGrowingRect(int x, int y, int w, int h, uint16_t color, float progress);
+uint16_t FadeColor(uint16_t color, float brightness);
+
 // 【接口说明】绘制中间折角的水平分隔线，编辑页用它把标题链路和滚轮区域分开。
 void DrawTacticalDivider(int y = -1, uint16_t color = UITheme::COLOR_ACCENT);
 void DrawTip(const char* text, int y = -1, float fade = -1.0f);

@@ -132,6 +132,15 @@ void loop()
 {
     SysUsbMode::Service();
 
+    // The short startup entrance uses the display clock before regular I2C/storage polling.
+    // AppManager still dispatches buttons, encoder events, commands and page changes.
+    if (UIBoot::MenuTransitionActive())
+    {
+        appManager.run();
+        delay(1);
+        return;
+    }
+
     /*
      * 网络周期维护：
      * - 到点触发开机公共联网周期；

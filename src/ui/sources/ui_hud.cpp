@@ -8,6 +8,8 @@
 - HUD 宽度根据标题和状态文字宽度动态计算。
 */
 #include "ui/ui_hud.h"
+#include "ui/ui_boot.h"
+#include "ui/ui_frame.h"
 #include "hal/hal.h"
 #include "ui/ui_theme.h"
 #include "lang/ui_strings.h"
@@ -78,27 +80,32 @@ bool UIHud_RuntimeStatusChanged(const SysHudStatus &now)
 
 void UIHud_DrawBatteryIcon(int32_t x, int32_t y, const SysHudStatus &status)
 {
+    const auto entrance = UIBoot::GetMenuEntrance();
     const uint16_t color_frame = TFT_WHITE;
     const uint16_t color_fill = (status.battery_percent > 20 || status.charging) ? TFT_CYAN : TFT_RED;
 
-    HAL_Draw_Rect(x, y, 22, 10, color_frame);
-    HAL_Fill_Rect(x + 22, y + 3, 2, 4, color_frame);
+    UIFrame::DrawGrowingRect(x, y, 22, 10, color_frame, entrance.frame);
+    if (entrance.fill > 0) HAL_Fill_Rect(x + 22, y + 3, 2, 4, UIFrame::FadeColor(color_frame,entrance.fill));
+    if (entrance.fill < 1) UIFrame::DrawGrowingRect(x + 22, y + 3, 2, 4, color_frame, entrance.outline);
     HAL_Fill_Rect(x + 1, y + 1, 20, 8, TFT_BLACK);
 
     int blocks = (status.battery_percent + 10) / 20;
     if (status.battery_percent > 0 && blocks == 0)
         blocks = 1;
     for (int i = 0; i < blocks; ++i)
-        HAL_Fill_Rect(x + 2 + i * 4, y + 2, 3, 6, color_fill);
+    {
+        if (entrance.fill > 0) HAL_Fill_Rect(x + 2 + i * 4, y + 2, 3, 6, UIFrame::FadeColor(color_fill,entrance.fill));
+        if (entrance.fill < 1) UIFrame::DrawGrowingRect(x + 2 + i * 4, y + 2, 3, 6, color_fill,entrance.outline);
+    }
 
     if (status.charging && status.charging_indicator_on)
     {
         const int lx = x + 26;
         const int ly = y + 1;
         const uint16_t bolt_color = 0xFFE0;
-        HAL_Draw_Line(lx + 2, ly, lx, ly + 4, bolt_color);
-        HAL_Draw_Line(lx, ly + 4, lx + 3, ly + 4, bolt_color);
-        HAL_Draw_Line(lx + 3, ly + 4, lx + 1, ly + 8, bolt_color);
+        UIFrame::DrawGrowingLine(lx+2,ly,lx,ly+4,bolt_color,entrance.frame);
+        UIFrame::DrawGrowingLine(lx,ly+4,lx+3,ly+4,bolt_color,entrance.frame);
+        UIFrame::DrawGrowingLine(lx+3,ly+4,lx+1,ly+8,bolt_color,entrance.frame);
     }
 }
 
@@ -121,6 +128,7 @@ void UIHud_DrawSyncOverlay(uint8_t intensity)
 // 【函数说明】绘制菜单左栏：顶部电池，中部标题和时间，底部 BUS/TMR 状态，并返回左栏实际宽度。
 int UIHud_DrawLeftPanel(const char* title_text, const SysHudStatus &status)
 {
+    const auto entrance = UIBoot::GetMenuEntrance();
     UIHud_DrawBatteryIcon(4, 4, status);
 
     int sh = HAL_Get_Screen_Height();
@@ -170,32 +178,32 @@ int UIHud_DrawLeftPanel(const char* title_text, const SysHudStatus &status)
     // 一两行状态维持原来的标题位置；增加第三行时与时间保持整体间距。
     int title_x = (left_panel_w - title_w) / 2;
     int title_y = time_y - HAL_Get_Font_Line_Height(HAL_FONT_TITLE) - 8;
-    HAL_Screen_ShowLine_Font(title_x, title_y, title_text, HAL_FONT_TITLE, TFT_CYAN);
+    if (UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudTitle) > 0) HAL_Screen_ShowLine_Font(title_x, title_y, title_text, HAL_FONT_TITLE, UIFrame::FadeColor(TFT_CYAN,UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudTitle)));
 
     // 时间使用小字体，防止左栏过宽；时间文本由 SYS HUD 快照统一提供。
     int time_x = (left_panel_w - time_w) / 2;
-    HAL_Screen_ShowSmallLine(time_x, time_y, status.time_text);
+    if (UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudTime) > 0) HAL_Screen_ShowSmallLine_Color(time_x, time_y, status.time_text, UIFrame::FadeColor(TFT_CYAN,UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudTime)));
 
-    HAL_Draw_Line(left_panel_w, UITheme::Menu::LineMarginY(), left_panel_w, sh - UITheme::Menu::LineMarginY(), 1);
+    UIFrame::DrawGrowingLine(left_panel_w, UITheme::Menu::LineMarginY(), left_panel_w, sh - UITheme::Menu::LineMarginY(), 1,entrance.frame);
 
     int hud_y_offset = sh - HAL_Get_Font_Line_Height(HAL_FONT_SMALL) - 4;
 
     if (status.nfc_active)
     {
         int bus_w = s_busMetric.width;
-        HAL_Screen_ShowSmallLine((left_panel_w - bus_w) / 2, hud_y_offset, bus_str);
+        if (UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudBus) > 0) HAL_Screen_ShowSmallLine_Color((left_panel_w - bus_w) / 2, hud_y_offset, bus_str,UIFrame::FadeColor(TFT_CYAN,UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudBus)));
         hud_y_offset -= HudStackLineH();
     }
 
     if (status.countdown_active)
     {
         int tmr_w = s_timerMetric.width;
-        HAL_Screen_ShowSmallLine((left_panel_w - tmr_w) / 2, hud_y_offset, tmr_str);
+        if (UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudTimer) > 0) HAL_Screen_ShowSmallLine_Color((left_panel_w - tmr_w) / 2, hud_y_offset, tmr_str,UIFrame::FadeColor(TFT_CYAN,UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudTimer)));
         hud_y_offset -= HudStackLineH();
     }
     if (status.pomodoro_active)
     {
-        HAL_Screen_ShowSmallLine((left_panel_w-s_pomodoroMetric.width)/2,hud_y_offset,pom_str);
+        if (UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudPomodoro) > 0) HAL_Screen_ShowSmallLine_Color((left_panel_w-s_pomodoroMetric.width)/2,hud_y_offset,pom_str,UIFrame::FadeColor(TFT_CYAN,UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudPomodoro)));
     }
 
     return left_panel_w;

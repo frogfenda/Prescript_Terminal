@@ -5,6 +5,7 @@
 */
 #include "ui/ui_paper_menu.h"
 #include "ui/ui_boot.h"
+#include "ui/ui_frame.h"
 #include "ui/ui_menu_motion.h"
 #include "ui/ui_text.h"
 #include "ui/ui_hud.h"
@@ -27,17 +28,20 @@ uint16_t Dim(uint16_t color, float strength)
 // 状态栏长标题用既有裁剪工具，完整菜单文字仍在中央纸条保留两行。
 void DrawStatus(UIMenuRenderSource &menu, const SysHudStatus &status)
 {
+    const auto entrance = UIBoot::GetMenuEntrance();
     const int sw = HAL_Get_Screen_Width();
     const int sh = HAL_Get_Screen_Height();
     const int clock_w = HAL_Get_Text_Width(status.time_text);
     UIHud_DrawBatteryIcon(8, 10, status);
-    UIText::DrawClippedFaded(46, 5, menu.getMenuRenderTitle(), 0.5f, 46, sw - clock_w - 20);
-    HAL_Screen_ShowSmallLine_Color(sw - clock_w - 8, 5, status.time_text, Text);
-    HAL_Draw_Line(8, 29, sw - 8, 29, Muted);
+    UIFrame::DrawGrowingLine(8,29,sw-8,29,Muted,entrance.frame);
+    if (entrance.text <= 0) return;
+    const float title_alpha = UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudTitle);
+    if (title_alpha > 0) UIText::DrawClippedFaded(46,5,menu.getMenuRenderTitle(),1-.5f*title_alpha,46,sw-clock_w-20);
+    HAL_Screen_ShowSmallLine_Color(sw - clock_w - 8, 5, status.time_text,Dim(Text,UIBoot::GetMenuTextAlpha(UIMenuEntrance::HudTime)));
 
     char page[24];
     snprintf(page, sizeof(page), "%02d / %02d", menu.getMenuRenderSelection() + 1, menu.getMenuRenderCount());
-    HAL_Screen_ShowSmallLine_Color(12, sh - 22, page, Text);
+    HAL_Screen_ShowSmallLine_Color(12, sh - 22, page, Dim(Text,UIBoot::GetMenuTextAlpha(UIMenuEntrance::PaperPage)));
     char running[40] = {};
     if (status.countdown_active && status.nfc_active)
         snprintf(running, sizeof(running), "BUS %02d  TMR %02d:%02d", status.nfc_remaining_sec,
@@ -48,12 +52,13 @@ void DrawStatus(UIMenuRenderSource &menu, const SysHudStatus &status)
     else if (status.nfc_active)
         snprintf(running, sizeof(running), "BUS %02d", status.nfc_remaining_sec);
     if (running[0])
-        HAL_Screen_ShowSmallLine_Color(sw - HAL_Get_Text_Width(running) - 10, sh - 22, running, TFT_CYAN);
+        HAL_Screen_ShowSmallLine_Color(sw - HAL_Get_Text_Width(running) - 10, sh - 22, running, Dim(TFT_CYAN,UIBoot::GetMenuTextAlpha(UIMenuEntrance::PaperStatus)));
 }
 
 // 一张纸条：远处只降低高度/亮度并抬高阴影，正文始终保持真实字号与朝向。
 void DrawSlip(UIMenuRenderSource &menu, int slot, float position)
 {
+    const auto entrance = UIBoot::GetMenuEntrance();
     const int sw = HAL_Get_Screen_Width();
     const float offset = slot - position;
     const float depth = min(fabsf(offset), 1.0f);
@@ -66,18 +71,28 @@ void DrawSlip(UIMenuRenderSource &menu, int slot, float position)
     const int y = cy - h / 2;
     if (x >= sw || x + w <= 0) return;
     const int index = Wrap(slot, menu.getMenuRenderCount());
-    HAL_Fill_Rect(x + 4, y + h, w - 2, 4, Dim(Edge, 0.17f));
-    HAL_Fill_Rect(x, y, w, h, Dim(Paper, strength));
-    HAL_Draw_Rect(x, y, w, h, Dim(Edge, strength));
-    HAL_Draw_Line(x + 8, y + 2, x + w - 11, y + 2, Dim(Text, strength * 0.45f));
+    if (entrance.fill > 0)
+    {
+        HAL_Fill_Rect(x + 4, y + h, w - 2, 4, Dim(Edge, 0.17f*entrance.fill));
+        HAL_Fill_Rect(x, y, w, h, Dim(Paper, strength*entrance.fill));
+    }
+    UIFrame::DrawGrowingRect(x,y,w,h,Dim(Edge,strength),entrance.frame);
+    UIFrame::DrawGrowingLine(x+8,y+2,x+w-11,y+2,Dim(Text,strength*.45f),entrance.frame);
     // 撕孔和右上折角提供实体纸条的识别度，避免大面积纹理干扰字形。
     for (int py = y + 9; py < y + h - 5; py += 10)
     {
         HAL_Fill_Rect(x + 5, py, 3, 3, TFT_BLACK);
         HAL_Fill_Rect(x + w - 8, py, 3, 3, TFT_BLACK);
     }
-    HAL_Fill_Triangle(x + w - 12, y + 1, x + w - 2, y + 1, x + w - 2, y + 11, Dim(Edge, strength));
-    HAL_Draw_Line(x + 14, y + 7, x + 14, y + h - 7, Dim(Edge, strength * 0.25f));
+    if (entrance.fill > 0) HAL_Fill_Triangle(x+w-12,y+1,x+w-2,y+1,x+w-2,y+11,Dim(Edge,strength*entrance.fill));
+    if (entrance.fill < 1)
+    {
+        UIFrame::DrawGrowingLine(x+w-12,y+1,x+w-2,y+1,Dim(Edge,strength),entrance.outline);
+        UIFrame::DrawGrowingLine(x+w-2,y+1,x+w-2,y+11,Dim(Edge,strength),entrance.outline);
+        UIFrame::DrawGrowingLine(x+w-2,y+11,x+w-12,y+1,Dim(Edge,strength),entrance.outline);
+    }
+    UIFrame::DrawGrowingLine(x+14,y+7,x+14,y+h-7,Dim(Edge,strength*.25f),entrance.frame);
+    if (entrance.text <= 0) return;
 
     const char *prefix = nullptr, *value = nullptr, *suffix = nullptr;
     const bool editing = index == menu.getMenuRenderSelection() && fabsf(offset) < 0.55f &&
@@ -99,7 +114,7 @@ void DrawSlip(UIMenuRenderSource &menu, int slot, float position)
     {
         uint16_t color = menu.getMenuRenderItemColor(index);
         if (color == TFT_CYAN) color = Text;
-        menu.drawMenuRenderLabel(index, cx, cy, text_w, Dim(color, strength));
+        menu.drawMenuRenderLabel(index, cx, cy, text_w, Dim(color, strength*UIBoot::GetMenuTextAlpha(UIMenuEntrance::MenuTextBase+index*2)));
     }
 }
 }
@@ -123,6 +138,8 @@ bool UIPaperMenuRenderer::update(float target, uint32_t now)
 
 void UIPaperMenuRenderer::draw(UIMenuRenderSource &menu, float visual_position, const SysHudStatus &status)
 {
+    if (UIBoot::DrawMenuBackdrop()) { HAL_Screen_Update(); return; }
+    const auto entrance = UIBoot::GetMenuEntrance();
     HAL_Sprite_Clear();
     const int sw = HAL_Get_Screen_Width();
     const int count = menu.getMenuRenderCount();
@@ -130,9 +147,9 @@ void UIPaperMenuRenderer::draw(UIMenuRenderSource &menu, float visual_position, 
     // 织线随送纸轻微错动；停稳后没有常驻背景动画，也不消耗持续整屏刷新。
     const int phase = (int)roundf(visual_position * 8) % 18;
     for (int y = 39; y < HAL_Get_Screen_Height() - 26; y += 12)
-        HAL_Draw_Line(0, y, sw - 1, y, Thread);
+        UIFrame::DrawGrowingLine(0,y,sw-1,y,Thread,entrance.rope);
     for (int x = phase - 18; x < sw; x += 18)
-        HAL_Draw_Line(x, 35, x + 20, HAL_Get_Screen_Height() - 26, Thread);
+        UIFrame::DrawGrowingLine(x,35,x+20,HAL_Get_Screen_Height()-26,Thread,entrance.rope);
     const int base = (int)roundf(visual_position);
     // 从远到近画，中心纸条覆盖相邻纸条；单项菜单不重复同一张纸。
     for (int i = base - 2; i <= base + 2; ++i)
@@ -147,15 +164,14 @@ void UIPaperMenuRenderer::draw(UIMenuRenderSource &menu, float visual_position, 
     {
         const int x = side ? right : left;
         const int dx = side ? -9 : 9;
-        HAL_Draw_Line(x, top, x + dx, top, Text);
-        HAL_Draw_Line(x, top, x, top + 6, Text);
-        HAL_Draw_Line(x, bottom, x + dx, bottom, Text);
-        HAL_Draw_Line(x, bottom, x, bottom - 6, Text);
+        UIFrame::DrawGrowingLine(x,top,x+dx,top,Text,entrance.frame);
+        UIFrame::DrawGrowingLine(x,top,x,top+6,Text,entrance.frame);
+        UIFrame::DrawGrowingLine(x,bottom,x+dx,bottom,Text,entrance.frame);
+        UIFrame::DrawGrowingLine(x,bottom,x,bottom-6,Text,entrance.frame);
     }
     // 清除边缘被纸条覆盖的状态带；状态按原有聚合服务显示，不引入额外计时。
     HAL_Fill_Rect(0, 0, sw, 31, TFT_BLACK);
     HAL_Fill_Rect(0, HAL_Get_Screen_Height() - 25, sw, 25, TFT_BLACK);
     DrawStatus(menu, status);
-    UIBoot::CompositeMenuFrame();
     HAL_Screen_Update();
 }

@@ -11,9 +11,44 @@
 而是通过 UITheme::Frame 按当前 428×142 画布计算，保证后续屏幕尺寸变化时优先改主题层。
 */
 #include "ui/ui_frame.h"
+#include "ui/ui_boot.h"
 #include <math.h>
 
 namespace UIFrame {
+
+uint16_t FadeColor(uint16_t color, float brightness)
+{
+    if (color == 1) color = TFT_CYAN;
+    if (brightness >= 1) return color;
+    const unsigned amount = (unsigned)(constrain(brightness,0.0f,1.0f)*64+.5f);
+    return ((((color&0xf81f)*amount)>>6)&0xf81f) | ((((color&0x07e0)*amount)>>6)&0x07e0);
+}
+
+void DrawGrowingLine(int x0, int y0, int x1, int y1, uint16_t color, float progress)
+{
+    if (progress >= 1) { HAL_Draw_Line(x0,y0,x1,y1,color); return; }
+    if (UIBoot::MenuTransitionActive())
+    {
+        const UIMenuEntrance::Span span = UIBoot::GetLineGrowth(UIMenuEntrance::LineKey(x0,y0,x1,y1,color));
+        if (!span.visible) return;
+        HAL_Draw_Line(x0+(int)lroundf((x1-x0)*span.low), y0+(int)lroundf((y1-y0)*span.low),
+                      x0+(int)lroundf((x1-x0)*span.high),y0+(int)lroundf((y1-y0)*span.high),color);
+        return;
+    }
+    const float reach = constrain(progress,0.0f,1.0f)*.5f;
+    const int dx = (int)lroundf((x1-x0)*reach), dy = (int)lroundf((y1-y0)*reach);
+    HAL_Draw_Line(x0,y0,x0+dx,y0+dy,color);
+    HAL_Draw_Line(x1,y1,x1-dx,y1-dy,color);
+}
+
+void DrawGrowingRect(int x, int y, int w, int h, uint16_t color, float progress)
+{
+    if (progress >= 1) { HAL_Draw_Rect(x,y,w,h,color); return; }
+    DrawGrowingLine(x,y,x+w-1,y,color,progress);
+    DrawGrowingLine(x,y+h-1,x+w-1,y+h-1,color,progress);
+    DrawGrowingLine(x,y,x,y+h-1,color,progress);
+    DrawGrowingLine(x+w-1,y,x+w-1,y+h-1,color,progress);
+}
 
 void DrawTimerProgress(float progress, int y, uint16_t color)
 {
@@ -47,6 +82,13 @@ void DrawRoundDots(uint32_t current, uint32_t total, int y)
 
 void DrawFloatingSelection(int x, int y, int w, int h, float reflection)
 {
+    const float reveal = UIBoot::GetMenuEntrance().frame;
+    auto line = [reveal](int x0,int y0,int x1,int y1,uint16_t color) {
+        DrawGrowingLine(x0,y0,x1,y1,color,reveal);
+    };
+    auto rect = [reveal](int x0,int y0,int width,int height,uint16_t color) {
+        DrawGrowingRect(x0,y0,width,height,color,reveal);
+    };
     if (w <= 2 || h <= 2)
         return;
     reflection = constrain(reflection, -1.0f, 1.0f);
@@ -63,33 +105,33 @@ void DrawFloatingSelection(int x, int y, int w, int h, float reflection)
     const uint16_t right_light = shade(0.46f + reflection * 0.20f);
 
     // 后缘始终向右下偏移 2～3px，通过连接角线表达薄面板厚度；前框位置不随之移动。
-    HAL_Draw_Line(x + depth, bottom + depth, right + depth, bottom + depth, shade(0.15f));
-    HAL_Draw_Line(right + depth, y + depth, right + depth, bottom + depth, shade(0.20f));
-    HAL_Draw_Line(x, bottom, x + depth, bottom + depth, shade(0.23f));
-    HAL_Draw_Line(right, bottom, right + depth, bottom + depth, shade(0.25f));
-    HAL_Draw_Line(right, y, right + depth, y + depth, shade(0.30f));
-    HAL_Draw_Rect(x - 2, y - 2, w + 4, h + 4, UITheme::COLOR_DIM);
-    HAL_Draw_Line(x, y, right, y, top_light);
-    HAL_Draw_Line(x, bottom, right, bottom, bottom_light);
-    HAL_Draw_Line(x, y, x, bottom, left_light);
-    HAL_Draw_Line(right, y, right, bottom, right_light);
+    line(x + depth, bottom + depth, right + depth, bottom + depth, shade(0.15f));
+    line(right + depth, y + depth, right + depth, bottom + depth, shade(0.20f));
+    line(x, bottom, x + depth, bottom + depth, shade(0.23f));
+    line(right, bottom, right + depth, bottom + depth, shade(0.25f));
+    line(right, y, right + depth, y + depth, shade(0.30f));
+    rect(x - 2, y - 2, w + 4, h + 4, UITheme::COLOR_DIM);
+    line(x, y, right, y, top_light);
+    line(x, bottom, right, bottom, bottom_light);
+    line(x, y, x, bottom, left_light);
+    line(right, y, right, bottom, right_light);
 
     // 短反光带沿上下框边柔和偏移，不进入正文；反向滚动时两侧亮度连续交换。
     const int glint_width = min(40, max(8, w / 6));
     const int glint_left = x + w / 3 + (int)lroundf(reflection * w * 0.12f);
-    HAL_Draw_Line(glint_left, y - 1, glint_left + glint_width, y - 1, shade(0.68f + reflection * 0.28f));
-    HAL_Draw_Line(glint_left, bottom + 1, glint_left + glint_width, bottom + 1, shade(0.40f - reflection * 0.28f));
+    line(glint_left, y - 1, glint_left + glint_width, y - 1, shade(0.68f + reflection * 0.28f));
+    line(glint_left, bottom + 1, glint_left + glint_width, bottom + 1, shade(0.40f - reflection * 0.28f));
 
     // 沿用上一版被认可的四角定位线，避免厚度和反光削弱选中区域的辨识度。
     const int bracket = min(9, max(5, h / 3));
-    HAL_Draw_Line(x - 3, y, x + bracket, y, 1);
-    HAL_Draw_Line(x - 3, y, x - 3, y + bracket, 1);
-    HAL_Draw_Line(x + w + 2, y, x + w - bracket, y, 1);
-    HAL_Draw_Line(x + w + 2, y, x + w + 2, y + bracket, 1);
-    HAL_Draw_Line(x - 3, y + h, x + bracket, y + h, 1);
-    HAL_Draw_Line(x - 3, y + h, x - 3, y + h - bracket, 1);
-    HAL_Draw_Line(x + w + 2, y + h, x + w - bracket, y + h, 1);
-    HAL_Draw_Line(x + w + 2, y + h, x + w + 2, y + h - bracket, 1);
+    line(x - 3, y, x + bracket, y, 1);
+    line(x - 3, y, x - 3, y + bracket, 1);
+    line(x + w + 2, y, x + w - bracket, y, 1);
+    line(x + w + 2, y, x + w + 2, y + bracket, 1);
+    line(x - 3, y + h, x + bracket, y + h, 1);
+    line(x - 3, y + h, x - 3, y + h - bracket, 1);
+    line(x + w + 2, y + h, x + w - bracket, y + h, 1);
+    line(x + w + 2, y + h, x + w + 2, y + h - bracket, 1);
 }
 
 // 【函数说明】绘制中间下折的战术分隔线。

@@ -90,6 +90,13 @@ void UIWheelMenuRenderer::draw(UIMenuRenderSource &menu, float v_pos,
                                const SysHudStatus &hud_status)
 {
     const uint32_t frame_start_us = micros();
+    if (UIBoot::DrawMenuBackdrop())
+    {
+        HAL_Screen_Update();
+        menu.resetMenuRenderFrameDt();
+        return;
+    }
+    const auto entrance = UIBoot::GetMenuEntrance();
     HAL_Sprite_Clear();
     const int sw = HAL_Get_Screen_Width();
     const int sh = HAL_Get_Screen_Height();
@@ -198,25 +205,33 @@ void UIWheelMenuRenderer::draw(UIMenuRenderSource &menu, float v_pos,
             const float rope_y = center_y + MenuVerticalOffset(rope_offset, item_spacing_y, active_sling);
             anchors[k] = {rope_x + layout->width * 0.5f, rope_y, (float)slot};
         }
-        ropes.draw(anchors, 9, v_pos, right_panel_x + 2, sw - 5);
+        ropes.draw(anchors, 9, v_pos, right_panel_x + 2, sw - 5,1.0f,entrance.rope);
     }
 
     UIFrame::DrawFloatingSelection(box_x, box_y, box_w, dynamic_box_h,
                                    menu.getMenuRenderReflection());
     const int tri_x = box_x + box_w - 6;
     const int tri_size = constrain(dynamic_box_h / 3, 5, 11);
-    HAL_Fill_Triangle(tri_x, center_y - tri_size, tri_x, center_y + tri_size,
-                      tri_x - tri_size - 1, center_y, 1);
+    if (entrance.fill > 0) HAL_Fill_Triangle(tri_x, center_y - tri_size, tri_x, center_y + tri_size,
+                      tri_x - tri_size - 1, center_y, UIFrame::FadeColor(TFT_CYAN,entrance.fill));
+    if (entrance.fill < 1)
+    {
+        UIFrame::DrawGrowingLine(tri_x,center_y-tri_size,tri_x,center_y+tri_size,1,entrance.outline);
+        UIFrame::DrawGrowingLine(tri_x,center_y+tri_size,tri_x-tri_size-1,center_y,1,entrance.outline);
+        UIFrame::DrawGrowingLine(tri_x-tri_size-1,center_y,tri_x,center_y-tri_size,1,entrance.outline);
+    }
 
     const int block_x = max(right_panel_x + UITheme::Menu::ScanBoxPadX() + 4,
                             center_x - (int)(label_width / 2.0f) - UITheme::Menu::PaddingX() -
                             UITheme::Menu::ScrollBarWidth());
-    HAL_Fill_Rect(block_x, center_y - dynamic_box_h / 2 + 2,
-                  UITheme::Menu::ScrollBarWidth(), dynamic_box_h - 4, 1);
+    if (entrance.fill > 0) HAL_Fill_Rect(block_x, center_y - dynamic_box_h / 2 + 2,
+                  UITheme::Menu::ScrollBarWidth(), dynamic_box_h - 4,UIFrame::FadeColor(TFT_CYAN,entrance.fill));
+    if (entrance.fill < 1) UIFrame::DrawGrowingRect(block_x, center_y - dynamic_box_h / 2 + 2,
+                  UITheme::Menu::ScrollBarWidth(), dynamic_box_h - 4,1,entrance.outline);
 
     const int base_idx = (int)roundf(v_pos);
     const int line_h = HAL_Get_Font_Line_Height(HAL_FONT_BODY);
-    for (int i = base_idx - 3; i <= base_idx + 3; ++i)
+    for (int i = base_idx - 3; entrance.text > 0 && i <= base_idx + 3; ++i)
     {
         const float offset = (float)i - v_pos;
         const float distance = fabsf(offset);
@@ -250,13 +265,15 @@ void UIWheelMenuRenderer::draw(UIMenuRenderSource &menu, float v_pos,
         else
         {
             const uint16_t item_color = menu.getMenuRenderItemColor(real_idx);
+            const float first_alpha = UIBoot::GetMenuTextAlpha(UIMenuEntrance::MenuTextBase+real_idx*2);
+            const float second_alpha = UIBoot::GetMenuTextAlpha(UIMenuEntrance::MenuTextBase+real_idx*2+1);
             const int first_y = item_y - line_h / 2 -
                                 (int)lroundf((line_h + 2) * item_expansion * 0.5f);
-            if (item_layout->line_count > 0)
+            if (item_layout->line_count > 0 && first_alpha > 0)
                 HAL_Screen_ShowChineseLine_Faded_Color(
                     item_x + (text_width - item_layout->line_widths[0]) / 2,
-                    first_y, item_layout->lines[0].c_str(), distance, item_color);
-            if (item_layout->line_count > 1 && item_expansion > 0.002f)
+                    first_y, item_layout->lines[0].c_str(), distance, UIFrame::FadeColor(item_color,first_alpha));
+            if (item_layout->line_count > 1 && item_expansion > 0.002f && second_alpha > 0)
             {
                 const uint16_t second_color = (uint16_t)(
                     ((uint16_t)(((item_color >> 11) & 31) * item_expansion) << 11) |
@@ -265,12 +282,11 @@ void UIWheelMenuRenderer::draw(UIMenuRenderSource &menu, float v_pos,
                 HAL_Screen_ShowChineseLine_Faded_Color(
                     item_x + (text_width - item_layout->line_widths[1]) / 2,
                     first_y + line_h + 2, item_layout->lines[1].c_str(),
-                    distance, second_color);
+                    distance, UIFrame::FadeColor(second_color,second_alpha));
             }
         }
     }
 
-    UIBoot::CompositeMenuFrame();
     const uint32_t push_start_us = micros();
     HAL_Screen_Update();
     UI_RecordMenuFrameTiming(frame_start_us, push_start_us - frame_start_us,

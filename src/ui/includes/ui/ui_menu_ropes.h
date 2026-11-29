@@ -157,5 +157,5 @@ public:
      * 主循环串行调用；九控制点以内共享静态几何暂存，禁止跨任务或重入绘制。
      */
     void draw(const UIMenuRopeAnchor *anchors, int count, float visual_position,
-              int clip_left, int clip_right, float amplitude_scale = 1.0f) const;
+              int clip_left, int clip_right, float amplitude_scale = 1.0f, float reveal = 1.0f) const;
 };

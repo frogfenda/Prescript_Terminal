@@ -44,8 +44,17 @@ protected:
 
     void onLoop() override
     {
-        menu_redraw_pending |= UIBoot::MenuTransitionActive();
+        const bool entering = UIBoot::MenuTransitionActive();
+        menu_redraw_pending |= entering;
+        // The display's TE already paces the handoff; avoid adding a second deadline.
+        if (entering) menu_frame_gate.reset(0);
         AppMenuBase::onLoop();
+    }
+
+    void onKnob(int delta) override
+    {
+        UIBoot::CancelMenuTransition();
+        AppMenuBase::onKnob(delta);
     }
 
     // 【函数说明】返回16个主菜单入口，数量必须与UIStrings和下方路由保持一致。
