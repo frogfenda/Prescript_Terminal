@@ -7,36 +7,34 @@
 
 namespace BSP::Power
 {
-    // 【函数说明】初始化背光和功放使能脚，并设置成当前固件默认的“可显示、可发声”状态。
+    // 【函数说明】初始化功放并保持关闭；I2S就绪后由音频驱动开启。
     void BeginRails()
     {
         /*
          * GPIO7 接 NS4168 CTRL：低电平持续超过 100us 进入关断，高电平退出关断并选择右声道。
          * SYS 混音器把单声道复制到左右两个 I2S 时隙，因此选择右声道不会丢失音频。
          */
-        pinMode(Pins::BACKLIGHT, OUTPUT);
         pinMode(Pins::AUDIO_AMP_CTRL, OUTPUT);
-        SetAudioAmp(true);
-        SetBacklight(true);
-        Serial.println("[BSP][电源] 背光与功放使能引脚已初始化。");
+        SetAudioAmp(false);
+        Serial.println("[BSP][电源] 功放保持静音，等待 I2S 就绪。");
     }
 
     // 【函数说明】设置屏幕背光开关。当前硬件为高电平点亮。
     void SetBacklight(bool on)
     {
         gpio_num_t pin = (gpio_num_t)Pins::BACKLIGHT;
+        gpio_set_level(pin, on ? 1 : 0);
         gpio_hold_dis(pin);
         gpio_set_direction(pin, GPIO_MODE_OUTPUT);
-        gpio_set_level(pin, on ? 1 : 0);
     }
 
     // 【函数说明】设置 NS4168 控制脚；高电平工作、低电平关断。
     void SetAudioAmp(bool on)
     {
         gpio_num_t pin = (gpio_num_t)Pins::AUDIO_AMP_CTRL;
+        gpio_set_level(pin, on ? 1 : 0);
         gpio_hold_dis(pin);
         gpio_set_direction(pin, GPIO_MODE_OUTPUT);
-        gpio_set_level(pin, on ? 1 : 0);
     }
 
     // 【函数说明】Light Sleep 前锁住背光和功放 GPIO 电平，避免睡眠过程中引脚浮动。
@@ -60,7 +58,7 @@ namespace BSP::Power
     {
         /*
          * 当前原理图使用 1M/1M 分压与 GPIO1 CHAG。分压比例仍是 1:1；GPIO39 已专用于
-         * W25N01 MISO，电源代码不能再把它配置成充电输入。高阻分压的 ADC 稳定性仍需实板验证。
+         * W25Q64/W25Q128 MISO，电源代码不能再把它配置成充电输入。高阻分压的 ADC 稳定性仍需实板验证。
          */
         pinMode(Pins::BAT_ADC, ANALOG);
         pinMode(Pins::CHRG, INPUT);

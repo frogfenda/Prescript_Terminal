@@ -1,13 +1,14 @@
 /*
-【模块职责】FM17550 NFC 系统服务。后台扫描 MIFARE Classic 与 NTAG/Ultralight 卡，提取其中的
+【模块职责】PN532 NFC 系统服务。后台扫描 MIFARE Classic 与 NTAG/Ultralight 卡，提取其中的
 Prescript 请求行并投入主循环命令行队列；同时负责扩展板缺席、通信异常和系统休眠时的状态恢复。
 【能力边界】当前产品功能已移除手机模拟卡，保留的模拟查询接口只为现有 HUD/App 安全降级。
 */
 #include "sys/sys_nfc.h"
 
-#include "bsp/bsp_nfc_fm17550.h"
+#include "bsp/bsp_nfc_pn532.h"
 #include "sys/sys_ble_queue.h"
 #include "sys/sys_command_registry.h"
+#include "sys/sys_nfc_card.h"
 #include "sys/sys_config.h"
 #include "sys/sys_feedback.h"
 #include "sys/sys_sleep_scheduler.h"
@@ -30,6 +31,8 @@ namespace
 
     uint16_t s_idleMissCount = 0;
     uint8_t s_cardErrorCount = 0;
+    bool s_cardSessionNeedsReset = true;
+    SysNfcCard::Presence s_randomCardPresence;
 
     // MIFARE Classic 1K 的数据块列表；每个扇区的尾块是密钥区，绝不能当文本读取。
     constexpr uint8_t kMifareDataBlocks[] = {
@@ -64,21 +67,24 @@ namespace
 
     void enterOffline(const char *reason, uint32_t retryDelayMs = kOfflineRetryMs)
     {
-        BSP::NfcFm17550::MarkOffline();
+        BSP::NfcPn532::MarkOffline();
         s_nfcReady = false;
         clearHealthCounters();
         s_nextRetryMs = millis() + retryDelayMs;
         Serial.printf("[NFC] %s，%lu ms 后由后台重试。\n",
-                      reason ? reason : "FM17550 暂不可用",
+                      reason ? reason : "PN532 暂不可用",
                       (unsigned long)retryDelayMs);
     }
 
     bool reinitialize(const char *reason, bool longBootWait)
     {
-        const bool ok = BSP::NfcFm17550::Reinitialize(reason, longBootWait);
+        const bool ok = BSP::NfcPn532::Reinitialize(reason, longBootWait);
         s_nfcReady = ok;
         if (ok)
+        {
+            s_cardSessionNeedsReset = true;
             clearHealthCounters();
+        }
         return ok;
     }
 
@@ -137,12 +143,31 @@ namespace
         }
     }
 
+    bool resetCardSession(const char *reason)
+    {
+        // Reset the card's RF state as well as the reader's Classic authentication state.
+        if (!BSP::NfcPn532::SetRfField(false))
+        {
+            enterOffline("卡片会话断场失败", 1200);
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+        if (!BSP::NfcPn532::Reinitialize(reason, false))
+        {
+            enterOffline("卡片会话恢复失败", 1200);
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+        return true;
+    }
+
     bool selectSameCard(const uint8_t *expectedUid, uint8_t expectedUidLength)
     {
+        if (s_sleepRequest || !resetCardSession("卡片认证/读取重选")) return false;
         uint8_t uid[10] = {};
         uint8_t uidLength = 0;
         uint8_t sak = 0;
-        return BSP::NfcFm17550::ReadPassiveTarget(uid, &uidLength, &sak, 70) &&
+        return BSP::NfcPn532::ReadPassiveTarget(uid, &uidLength, &sak, 70) &&
                uidLength == expectedUidLength &&
                memcmp(uid, expectedUid, uidLength) == 0;
     }
@@ -158,7 +183,7 @@ namespace
             if (attempt > 0 && !selectSameCard(uid, uidLength))
                 continue;
 
-            if (BSP::NfcFm17550::MifareAuth(uid, uidLength, block, kMifareKeys[keyIndex]))
+            if (BSP::NfcPn532::MifareAuth(uid, uidLength, block, kMifareKeys[keyIndex]))
             {
                 preferredKey = keyIndex;
                 return true;
@@ -182,6 +207,7 @@ namespace
 
         for (uint8_t block : kMifareDataBlocks)
         {
+            if (s_sleepRequest) { readAborted = true; return false; }
             if (stopReading)
                 break;
 
@@ -189,7 +215,10 @@ namespace
             if (sector != currentSector)
             {
                 if (!authenticateSector(uid, uidLength, block, preferredKey))
+                {
+                    if (!s_nfcReady) { readAborted = true; return false; }
                     continue;
+                }
                 currentSector = sector;
             }
 
@@ -200,14 +229,14 @@ namespace
                 if (retry > 0)
                 {
                     if (!selectSameCard(uid, uidLength) ||
-                        !BSP::NfcFm17550::MifareAuth(uid,
+                        !BSP::NfcPn532::MifareAuth(uid,
                                                     uidLength,
                                                     block,
                                                     kMifareKeys[preferredKey]))
                         continue;
                 }
 
-                if (BSP::NfcFm17550::MifareReadBlock(block, data))
+                if (BSP::NfcPn532::MifareReadBlock(block, data))
                 {
                     blockOk = true;
                     appendCardBytes(rawText, data, sizeof(data), stopReading);
@@ -235,13 +264,14 @@ namespace
         // READ 命令一次返回四页，因此步长为 4，避免把同一批数据重复拼接四遍。
         for (uint8_t page = 4; page < 64 && !stopReading; page += 4)
         {
+            if (s_sleepRequest) { pageError = true; return false; }
             uint8_t data[16] = {};
             bool pageOk = false;
             for (uint8_t retry = 0; retry < 3; ++retry)
             {
                 if (retry > 0)
                     vTaskDelay(pdMS_TO_TICKS(10));
-                if (BSP::NfcFm17550::NtagReadFourPages(page, data))
+                if (BSP::NfcPn532::NtagReadFourPages(page, data))
                 {
                     pageOk = true;
                     appendCardBytes(rawText, data, sizeof(data), stopReading);
@@ -263,8 +293,9 @@ namespace
      * 卡片开头常有 NDEF 头部字节，从第一个“已注册组码 + .”的位置开始取；之后按换行切成多行。
      * 来源权限由命令框架检查（例如 BIND 组不允许 NFC），这里不再做子串过滤。
      */
-    bool enqueueExtractedCommand(const String &rawText)
+    bool enqueueExtractedCommand(const String &rawText, bool &randomCard, bool completeRead = true)
     {
+        randomCard = false;
         const int start = SysCommand_FindLineStart(rawText.c_str(), rawText.length());
         if (start < 0)
         {
@@ -278,19 +309,42 @@ namespace
         }
 
         int queued = 0;
-        int cursor = start;
-        while (cursor < (int)rawText.length())
+        SysNfcCard::TextSpan choices;
+        if (SysNfcCard::FindRandomPayload(rawText.c_str(), rawText.length(), start, choices))
         {
-            int end = rawText.indexOf((char)0x0A, cursor);
-            if (end < 0)
-                end = rawText.length();
-            String line = rawText.substring(cursor, end);
-            line.trim();
-            cursor = end + 1;
-            if (line.length() == 0)
-                continue;
-            if (SysCmdQueue_Push(SysCmdSource::Nfc, line.c_str(), line.length()))
-                ++queued;
+            randomCard = true;
+            if (!completeRead)
+            {
+                Serial.println("[NFC] 随机卡未完整读取，本次不抽取。");
+                Feedback_PlayNfcReadError();
+                return false;
+            }
+            SysNfcCard::TextSpan command;
+            if (!SysNfcCard::PickRandomCommand(choices, esp_random(), PrescriptConst::CMD_LINE_MAX - 1, command))
+            {
+                Serial.println("[NFC] 随机卡为空、含有格式错误的命令或单条超过511字节。");
+                Feedback_PlayNfcReadError();
+                return false;
+            }
+            if (SysCmdQueue_Push(SysCmdSource::Nfc, command.data, command.length))
+                queued = 1;
+        }
+        else
+        {
+            int cursor = start;
+            while (cursor < (int)rawText.length())
+            {
+                int end = rawText.indexOf((char)0x0A, cursor);
+                if (end < 0)
+                    end = rawText.length();
+                String line = rawText.substring(cursor, end);
+                line.trim();
+                cursor = end + 1;
+                if (line.length() == 0)
+                    continue;
+                if (SysCmdQueue_Push(SysCmdSource::Nfc, line.c_str(), line.length()))
+                    ++queued;
+            }
         }
 
         if (queued == 0)
@@ -321,7 +375,7 @@ namespace
             return;
 
         s_idleMissCount = 0;
-        if (!BSP::NfcFm17550::HealthCheck())
+        if (!BSP::NfcPn532::HealthCheck())
             enterOffline("长时间空轮询后版本寄存器失联", 1200);
     }
 
@@ -334,6 +388,7 @@ namespace
             // 只在两次卡片事务之间确认休眠，避免主线程把 UART 操作截断在半帧状态。
             if (s_sleepRequest)
             {
+                s_randomCardPresence.Reset();
                 s_sleepAck = true;
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
@@ -351,7 +406,7 @@ namespace
                 if (timeReached(s_nextRetryMs))
                 {
                     if (reinitialize("后台离线重试", false))
-                        Serial.println("[NFC] FM17550 已恢复，继续后台读卡。");
+                        Serial.println("[NFC] PN532 已恢复，继续后台读卡。");
                     else
                         s_nextRetryMs = millis() + kOfflineRetryMs;
                 }
@@ -359,33 +414,52 @@ namespace
                 continue;
             }
 
+            if (s_cardSessionNeedsReset)
+            {
+                if (!resetCardSession("读卡会话恢复")) continue;
+                s_cardSessionNeedsReset = false;
+                if (s_sleepRequest) continue;
+            }
             uint8_t uid[10] = {};
             uint8_t uidLength = 0;
             uint8_t sak = 0;
-            const bool found = BSP::NfcFm17550::ReadPassiveTarget(uid, &uidLength, &sak, 90);
+            const bool found = BSP::NfcPn532::ReadPassiveTarget(uid, &uidLength, &sak, 90);
+            if (s_sleepRequest) continue;
 
             if (!found)
             {
+                s_randomCardPresence.Miss();
                 noteIdleMiss();
                 waitForNextScan(250);
                 continue;
             }
 
             s_idleMissCount = 0;
+            if (!s_randomCardPresence.ShouldRead(uid, uidLength))
+            {
+                // 下一轮重新选择靶卡，避免已激活的卡片被误判为离场。
+                s_cardSessionNeedsReset = true;
+                waitForNextScan(250);
+                continue;
+            }
             char uidText[32] = {};
             formatUid(uid, uidLength, uidText);
             Serial.printf("[NFC] 检测到 ISO14443A 卡，UID=%s，SAK=%02X。\n", uidText, sak);
 
             String rawText;
             bool validCommand = false;
+            bool randomCard = false;
 
             // 常见 MIFARE Mini/1K/4K 的 SAK 都包含 08h 位；旧功能只扫描前 1K 数据块范围。
             if ((sak & 0x08) != 0)
             {
+                s_cardSessionNeedsReset = true;
                 bool readAborted = false;
-                if (readMifareText(uid, uidLength, rawText, readAborted) && !readAborted)
+                const bool readOk = readMifareText(uid, uidLength, rawText, readAborted);
+                if (s_sleepRequest) continue;
+                if (readOk && !readAborted)
                 {
-                    validCommand = enqueueExtractedCommand(rawText);
+                    validCommand = enqueueExtractedCommand(rawText, randomCard);
                 }
                 else
                 {
@@ -398,7 +472,8 @@ namespace
             {
                 bool pageError = false;
                 (void)readNtagText(rawText, pageError);
-                validCommand = enqueueExtractedCommand(rawText);
+                if (s_sleepRequest) continue;
+                validCommand = enqueueExtractedCommand(rawText, randomCard, !pageError);
                 if (pageError && !validCommand)
                     noteCardReadError("NTAG 连续页读取异常");
             }
@@ -408,7 +483,9 @@ namespace
                 Feedback_PlayNfcReadError();
             }
 
-            waitForNextScan(validCommand ? 1500 : 500);
+            if (validCommand && randomCard)
+                s_randomCardPresence.Accepted(uid, uidLength);
+            waitForNextScan(validCommand ? (randomCard ? 250 : 1500) : 500);
         }
     }
 }
@@ -418,9 +495,9 @@ void SysNFC::begin()
     SysSleep_SetBlocker(SysSleepBlocker::NfcEmulation, false);
 
     if (reinitialize("开机初始化", true))
-        Serial.println("[NFC] FM17550 实体卡读取服务已启动。");
+        Serial.println("[NFC] PN532 实体卡读取服务已启动。");
     else
-        enterOffline("开机未检测到 FM17550，服务进入后台重试态", 1200);
+        enterOffline("开机未检测到 PN532，服务进入后台重试态", 1200);
 
     startTaskIfNeeded();
 }
@@ -465,17 +542,19 @@ void SysNfc_Sleep()
         Serial.println("[NFC] 等待后台任务进入休眠安全点超时，将直接关闭射频场。");
 
     s_nfcReady = false;
-    BSP::NfcFm17550::Sleep();
-    Serial.println("[NFC] FM17550 已关闭射频并进入 Soft Power-down。");
+    if (BSP::NfcPn532::Sleep())
+        Serial.println("[NFC] PN532 已关闭射频并进入 PowerDown。");
+    else
+        Serial.println("[NFC] PN532 未确认休眠，唤醒后将重新探测。");
 }
 
 void SysNfc_Wakeup()
 {
-    BSP::NfcFm17550::Wakeup();
+    BSP::NfcPn532::Wakeup();
     s_sleepAck = false;
     s_sleepRequest = false;
     s_nfcReady = false;
     s_nextRetryMs = millis();
     startTaskIfNeeded();
-    Serial.println("[NFC] 已发送 UART 唤醒序列，后台将重新初始化 FM17550。");
+    Serial.println("[NFC] 已发送 UART 唤醒序列，后台将重新初始化 PN532。");
 }

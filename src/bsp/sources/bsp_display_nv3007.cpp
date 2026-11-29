@@ -1,8 +1,9 @@
 /*
-【模块职责】NV3007/NV3006A1 QSPI 长条屏驱动实现。来自当前硬件测试平台中已经验证的 QSPI/TE 时序。
+【模块职责】NV3007/NV3006A1 QSPI 长条屏驱动实现，包含 QSPI/TE 同步与背光控制。
 */
 #include "bsp/bsp_display_nv3007.h"
 #include "bsp/bsp_pins.h"
+#include "bsp/bsp_power.h"
 
 #include <initializer_list>
 #include <string.h>
@@ -63,7 +64,7 @@ namespace
             pinMode(BSP::Pins::LCD_CS, OUTPUT);
             digitalWrite(BSP::Pins::LCD_CS, HIGH);
             pinMode(BSP::Pins::LCD_BLK, OUTPUT);
-            digitalWrite(BSP::Pins::LCD_BLK, HIGH);
+            digitalWrite(BSP::Pins::LCD_BLK, LOW);
             pinMode(BSP::Pins::LCD_RST, OUTPUT);
 
             spi_bus_config_t bus = {};
@@ -93,8 +94,17 @@ namespace
             if (!ready_)
                 return false;
 
-            FillScreen(0x0000);
-            digitalWrite(BSP::Pins::LCD_BLK, HIGH);
+            if (!FillScreen(0x0000))
+            {
+                ready_ = false;
+                return false;
+            }
+            // Populate GRAM with display output disabled, then let the panel
+            // scan black before exposing it. SPI completion alone is too early.
+            if (!writeCommand(0x29))
+                return fail();
+            delay(200);
+            BSP::Power::SetBacklight(true);
             return ready_;
         }
 
@@ -920,8 +930,7 @@ namespace
 
             cmd(0x11);
             delay(220);
-            cmd(0x29);
-            delay(200);
+            cmd(0x28);
             return ok;
         }
 
@@ -1028,8 +1037,7 @@ namespace BSP::DisplayNv3007
 
     void SetBacklight(bool on)
     {
-        pinMode(BSP::Pins::LCD_BLK, OUTPUT);
-        digitalWrite(BSP::Pins::LCD_BLK, on ? HIGH : LOW);
+        BSP::Power::SetBacklight(on && IsReady());
     }
 
     bool FillScreen(uint16_t color)

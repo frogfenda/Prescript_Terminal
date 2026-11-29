@@ -1,5 +1,5 @@
 # ESP32-S3 N16R8 partition table: 16MB Flash, dual 4MB OTA and 2MB LittleFS.
-# Large FAT content has moved to the external W25N01GV; internal Flash keeps only firmware,
+# Large FAT content has moved to the external W25Q64/W25Q128; internal Flash keeps only firmware,
 # critical LittleFS/NVS state and coredump. Mailbox uses only the first 256KiB of the
 # 0x810000..0xDCFFFF reserved gap; existing app/LittleFS/outbox/identity offsets do not move.
 # Name,   Type, SubType, Offset,   Size,     Flags

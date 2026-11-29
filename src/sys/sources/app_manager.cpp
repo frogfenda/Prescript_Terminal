@@ -71,7 +71,7 @@ void AppManager::toggleLanguage()
     SysRes_OnLanguageChanged(current_lang);
 }
 
-void AppManager::begin()
+void AppManager::begin(bool launchStandby)
 {
     loadLanguageFromConfig();
     config_sleep_time_ms = sysConfig.sleep_time_ms;
@@ -83,7 +83,7 @@ void AppManager::begin()
     
     // App 注册集中在 AppRegistry，AppManager 不再维护零散 install 清单。
     AppRegistry_InstallSystemApps();
-    launch(AppId::Standby);
+    if (launchStandby) launch(AppId::Standby);
 }
 
 void AppManager::launch(AppId id)

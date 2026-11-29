@@ -6,6 +6,7 @@
 
 #include "hal/hal.h"
 #include "ui/ui_frame.h"
+#include "ui/ui_boot.h"
 #include "ui/ui_hud.h"
 #include "ui/ui_menu_motion.h"
 #include "ui/ui_paper_menu.h"
@@ -269,6 +270,7 @@ void UIWheelMenuRenderer::draw(UIMenuRenderSource &menu, float v_pos,
         }
     }
 
+    UIBoot::CompositeMenuFrame();
     const uint32_t push_start_us = micros();
     HAL_Screen_Update();
     UI_RecordMenuFrameTiming(frame_start_us, push_start_us - frame_start_us,

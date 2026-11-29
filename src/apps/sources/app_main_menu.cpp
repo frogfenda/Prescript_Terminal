@@ -5,6 +5,7 @@
 // 文件：src/apps/app_main_menu.cpp
 #include "apps/app_menu_base.h"
 #include "lang/ui_strings.h"
+#include "ui/ui_boot.h"
 
 class AppMainMenu : public AppMenuBase
 {
@@ -16,6 +17,7 @@ protected:
     // 【函数说明】主菜单被压栈进子页或切换去其他页面前，记录当前位置。
     void onBackground() override
     {
+        UIBoot::CancelMenuTransition();
         saved_selection = current_selection;
         AppMenuBase::onBackground();
     }
@@ -23,6 +25,7 @@ protected:
     // 【函数说明】主菜单被销毁重建前记录当前位置，供下次 onCreate 恢复。
     void onDestroy() override
     {
+        UIBoot::CancelMenuTransition();
         saved_selection = current_selection;
         AppMenuBase::onDestroy();
     }
@@ -37,6 +40,12 @@ protected:
             current_selection = saved_selection;
             onResume();
         }
+    }
+
+    void onLoop() override
+    {
+        menu_redraw_pending |= UIBoot::MenuTransitionActive();
+        AppMenuBase::onLoop();
     }
 
     // 【函数说明】返回16个主菜单入口，数量必须与UIStrings和下方路由保持一致。

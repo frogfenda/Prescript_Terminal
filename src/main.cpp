@@ -11,7 +11,6 @@
 #include "sys/sys_ble.h"
 #include "sys/storage/sys_fs.h"
 #include "sys/resources/sys_ordinary_prescripts.h"
-#include "sys/sys_boot_test.h"
 #include "hal/hal.h"
 #include "sys/app_manager.h"
 #include "sys/sys_audio.h"
@@ -30,19 +29,20 @@
 #include "sys/storage/sys_fat_update.h"
 #include "sys/resources/sys_res.h"
 #include "bsp/bsp_board.h"
+#include "ui/ui_boot.h"
 
 void setup()
 {
+    BSP::Board::BeginEarly();
     setCpuFrequencyMhz(PrescriptConst::CPU_RUNTIME_MHZ);
 
-    const bool bootTestEnabled = SysBootTest::Enabled();
-    SysUsbSession::BeginAndHandleBootMode(bootTestEnabled, SysBootTest::AllowsMscBoot());
+    SysUsbSession::BeginAndHandleBootMode();
 
-    if (bootTestEnabled)
-    {
-        SysBootTest::Setup();
-        return;
-    }
+    HAL_Init();
+    UIBoot::Begin();
+    // Complete motion before filesystem/BT initialization can stall the cache.
+    // Its final emblem stays visible while the remaining services prepare.
+    UIBoot::Finish();
 
     Serial.println("[系统] 正在启动。");
 
@@ -55,7 +55,7 @@ void setup()
     WiFi.mode(WIFI_OFF);
 
     /*
-     * 独立板级外设在文件系统和APP之前完成只读探测。W25N01初始化默认保持阵列写保护，
+     * 独立板级外设在文件系统和APP之前完成只读探测。外挂SPI NOR仅注册分区，不擦除或格式化，
      * 探测失败不会影响内部Flash上的LittleFS启动；外挂FAT会在后续统一挂载时独立报告失败。
      */
     BSP::Board::Begin();
@@ -104,7 +104,7 @@ void setup()
     SysCommand_Init();
     SysBLE_RegisterCommands();
     SysDeviceBinding_RegisterCommands();
-    appManager.begin();
+    appManager.begin(false);
 
     SysPrescriptTarget_Init();
 
@@ -121,17 +121,16 @@ void setup()
      * 延迟触发的好处是 UI 先进入 loop，用户不会在无网环境下看到首屏卡住。
      */
     NetService_RequestBootSync(4000);
+
+    UIBoot::BeginMenuTransition();
+    appManager.launch(AppId::MainMenu);
+    appManager.resetIdleTimer();
+    Serial.println("[系统] 开机完成，进入主菜单。");
 }
 
 void loop()
 {
     SysUsbMode::Service();
-
-    if (SysBootTest::Enabled())
-    {
-        SysBootTest::Loop();
-        return;
-    }
 
     /*
      * 网络周期维护：

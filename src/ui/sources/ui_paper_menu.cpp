@@ -4,6 +4,7 @@
 【资源】全部为 HAL 几何图元与既有字体，不分配图片、不打开文件、不增加后台任务。
 */
 #include "ui/ui_paper_menu.h"
+#include "ui/ui_boot.h"
 #include "ui/ui_menu_motion.h"
 #include "ui/ui_text.h"
 #include "ui/ui_hud.h"
@@ -155,5 +156,6 @@ void UIPaperMenuRenderer::draw(UIMenuRenderSource &menu, float visual_position, 
     HAL_Fill_Rect(0, 0, sw, 31, TFT_BLACK);
     HAL_Fill_Rect(0, HAL_Get_Screen_Height() - 25, sw, 25, TFT_BLACK);
     DrawStatus(menu, status);
+    UIBoot::CompositeMenuFrame();
     HAL_Screen_Update();
 }

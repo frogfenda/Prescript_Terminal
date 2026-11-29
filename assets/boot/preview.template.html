@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>指令终端 · SVG 开机预览</title>
+  <style>
+    :root { color-scheme: dark; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; color: #e7e4db; background: #111214; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 40px 24px; }
+    main { width: min(1120px, 100%); }
+    header { display: flex; justify-content: space-between; align-items: end; gap: 18px; margin-bottom: 20px; }
+    .eyebrow { margin: 0 0 8px; color: #9e8b61; font-size: 11px; letter-spacing: .22em; }
+    h1 { margin: 0; font-size: 24px; font-weight: 500; letter-spacing: .05em; }
+    .ratio { color: #8c8d90; font-size: 12px; text-align: right; line-height: 1.8; }
+    .screen-well { display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 24px 0; min-height: 220px; border: 1px solid #2a2c30; border-radius: 12px; background: #08090a; overflow: hidden; }
+    #screen { width: 100%; aspect-ratio: 428 / 142; background: #000; flex: none; }
+    #screen.native { width: 428px; max-width: 100%; }
+    #screen > svg { display: block; width: 100%; height: 100%; }
+    .transport { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 18px 0 16px; }
+    .buttons, .options { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    button, select { border: 1px solid #34363b; border-radius: 6px; background: #1c1e22; color: #d9d7d1; font: inherit; font-size: 13px; min-height: 36px; padding: 7px 13px; cursor: pointer; }
+    button:hover, select:hover { border-color: #84744f; }
+    button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #cbb37b; outline-offset: 4px; }
+    #toggle { background: #d5bf8f; border-color: #d5bf8f; color: #1c1913; min-width: 76px; }
+    .options { color: #a6a5a0; font-size: 12px; gap: 14px; }
+    label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+    input[type="checkbox"] { accent-color: #d5bf8f; }
+    .glow-control { white-space: nowrap; }
+    #glow-strength { width: 88px; margin: 0; accent-color: #cfb77f; cursor: pointer; }
+    #glow-value { width: 36px; font-variant-numeric: tabular-nums; color: #c6b385; }
+    #timeline { width: 100%; margin: 5px 0 12px; accent-color: #cfb77f; cursor: pointer; }
+    .readout { display: flex; justify-content: space-between; gap: 16px; color: #9b9a95; font-size: 12px; }
+    #time { font-variant-numeric: tabular-nums; color: #c6b385; }
+    .phases { display: flex; margin: 26px 0 0; padding: 0; list-style: none; border-top: 1px solid #2c2e32; }
+    .phases li { flex: 1; padding: 11px 0 0; color: #696c72; font-size: 11px; letter-spacing: .05em; }
+    .phases li.active { color: #ddc994; border-top: 1px solid #ddc994; margin-top: -1px; }
+    footer { margin-top: 24px; color: #74777c; font-size: 12px; line-height: 1.8; }
+    @media (max-width: 600px) {
+      body { padding: 24px 14px; }
+      h1 { font-size: 20px; }
+      header { align-items: start; }
+      .ratio { font-size: 10px; }
+      .screen-well { min-height: 160px; }
+      .transport { align-items: start; }
+      .options { width: 100%; }
+      .phases li { font-size: 10px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div><p class="eyebrow">PRESCRIPT TERMINAL / THE INDEX</p><h1>开机动画预览</h1></div>
+      <div class="ratio">SVG 原始比例 2170 : 725<br>屏幕视口 428 × 142 · 等比居中</div>
+    </header>
+    <div class="screen-well"><div id="screen" aria-label="指令终端开机动画">
+<!-- BOOT_SVG -->
+    </div></div>
+    <div class="transport">
+      <div class="buttons">
+        <button id="toggle" type="button">暂停</button>
+        <button id="replay" type="button">重播</button>
+        <button id="hold" type="button">最终定格</button>
+      </div>
+      <div class="options">
+        <select id="size" aria-label="预览尺寸"><option value="fit">等比适配</option><option value="native">原尺寸 428 × 142</option></select>
+        <select id="speed" aria-label="播放速度"><option value="0.5">0.5× 慢放</option><option value="1" selected>1× 速度</option></select>
+        <label><input id="glow" type="checkbox" checked>光晕</label>
+        <label class="glow-control">强度<input id="glow-strength" type="range" min="0" max="2" step="0.05" value="1" aria-label="光晕强度"><output id="glow-value" for="glow-strength">100%</output></label>
+        <label><input id="loop" type="checkbox">循环</label>
+      </div>
+    </div>
+    <input id="timeline" type="range" min="0" max="4" step="0.001" value="0" aria-label="动画进度">
+    <div class="readout"><span id="phase">红绳牵入</span><span id="time">0.00 / 4.00 s</span></div>
+    <ol class="phases" aria-label="动画阶段"><li>01 牵入</li><li>02 接续</li><li>03 浮现</li><li>04 回落</li><li>05 定格</li></ol>
+    <footer>拖动进度检查任意一帧。空格播放或暂停，R 重播，方向键逐帧查看。成形后保持同一套矢量图元。</footer>
+  </main>
+  <script>
+/* BOOT_MOTION */
+  </script>
+</body>
+</html>

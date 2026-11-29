@@ -38,8 +38,8 @@ public:
     uint32_t config_sleep_time_ms;
 
     AppManager();
-    // 【接口说明】装载语言、资源和系统事件订阅，调用 AppRegistry 安装后台回调，最后进入 Standby 页面。
-    void begin();
+    // 装载资源和事件订阅；开机动画期间可延后首屏导航，避免多个绘制者同时使用 Sprite。
+    void begin(bool launchStandby = true);
 
     // Preferred navigation API: AppId keeps cross-app dependencies centralized in AppRegistry.
     // 【接口说明】清空页面栈并启动指定 AppId，适合主菜单跳转和全局切换到待机/指令页。

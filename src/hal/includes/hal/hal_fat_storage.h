@@ -4,12 +4,12 @@
 #include <FS.h>
 
 /*
-【模块职责】管理外挂W25N01GV上FAT卷的唯一访问权。
+【模块职责】管理外挂W25Q128上FAT卷的唯一访问权。
 
-- ESP应用模式：把Dhara固定逻辑块注册为FatFs/VFS并挂载到/fat；失败时绝不自动格式化。
+- ESP应用模式：把ESP-IDF磨损均衡逻辑块注册为FatFs/VFS并挂载到/fat；失败时绝不自动格式化。
 - PC磁盘模式：卸载VFS后把同一组固定逻辑块直接提供给USB MSC。
 - 两种模式严格互斥，避免 Windows 与 ESP 同时写入导致 FAT 卷损坏。
-- 正式固件只接受已完成卷身份提交的介质，不保留格式化或整区擦除入口。
+- 磨损均衡层创建/恢复自身元数据；FAT格式化由用户在USB磁盘模式显式执行。
 
 本模块不包含 USB、CDC、按键或启动策略，也没有静态初始化副作用。
 */
@@ -31,12 +31,12 @@ namespace HAL::FatStorage
         uint16_t blockSize = 0;
     };
 
-    // ESP侧挂载。失败时绝不格式化，也不会修改没有正式卷身份的介质。
+    // ESP侧挂载。FAT挂载失败时绝不自动格式化。
     bool MountForEsp(const char *mountPoint = DEFAULT_MOUNT_POINT,
                      uint8_t maxOpenFiles = 10);
     void UnmountFromEsp();
 
-    // PC侧原始块后端。不挂载FatFs，仅恢复Dhara映射并暴露固定2048字节逻辑块。
+    // PC侧逻辑块后端。不挂载FatFs，暴露与ESP侧相同的磨损均衡扇区（当前框架4096字节）。
     bool OpenForUsb();
     void CloseForUsb();
 

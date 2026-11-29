@@ -9,6 +9,7 @@
 #include "hal/hal_fat_storage.h"
 #include "sys/storage/sys_fs.h"
 #include "sys/storage/sys_usb_mode.h"
+#include "ui/ui_boot.h"
 
 #include <LittleFS.h>
 #include <Update.h>
@@ -179,6 +180,7 @@ namespace
     {
         if (s_updateUiReady)
             return;
+        UIBoot::Cancel();
         HAL_Init();
         s_updateUiReady = true;
     }
@@ -641,7 +643,7 @@ namespace SysFatUpdate
         }
         else
         {
-            Serial.println("[FATFS] 外挂NAND卷挂载失败；不会自动格式化，请运行隔离初始化固件检查或建卷。");
+            Serial.println("[FATFS] 外挂NOR卷挂载失败；不会自动格式化，请在USB磁盘模式检查FAT卷。");
         }
 
         // 更新扫描完成后才挂载 LittleFS，确保刷写镜像时不存在旧文件句柄。

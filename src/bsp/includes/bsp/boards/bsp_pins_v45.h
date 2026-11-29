@@ -1,7 +1,7 @@
 /*
 【模块职责】当前终端（“新新原理图主线”+“拓展版原理图”）唯一有效的板级引脚定义。
 【验证状态】本文件只依据 2026-08-31 原理图建立，尚未经过实板电气、方向或时序验证。
-【冲突约束】GPIO39/40/41/42 专用于 W25N01，GPIO1 专用于 CHAG；不得再引入旧 PN532 SPI/RESET 用途。
+【冲突约束】GPIO39/40/41/42 专用于 W25Q128，GPIO1 专用于 CHAG；不得再引入旧 PN532 SPI/RESET 用途。
 */
 #pragma once
 #include <Arduino.h>
@@ -42,17 +42,18 @@ namespace BSP::Pins
     constexpr int RTC_INT = 2;
 
     /*
-     * W25N01GV使用独立SPI3；它是原始NAND，由BSP+Dhara管理后再提供统一FAT块设备。
+     * W25Q128使用独立SPI3；它是16MiB SPI NOR，由ESP-IDF驱动和磨损均衡层提供FAT块设备。
      * 原理图网络名把STG_MOSI/STG_MISO写反：GPIO39实际连到芯片DO/IO1，GPIO40实际连到DI/IO0。
      * 这里按芯片引脚的真实数据方向命名，不能再次按错误网络名交换。
      */
-    constexpr int NAND_CS = 42;
-    constexpr int NAND_SCLK = 41;
-    constexpr int NAND_MISO = 39;
-    constexpr int NAND_MOSI = 40;
+    constexpr int FLASH_CS = 42;
+    constexpr int FLASH_SCLK = 41;
+    constexpr int FLASH_MISO = 39;
+    constexpr int FLASH_MOSI = 40;
 
-    // FM17550 使用 UART0：GPIO43 发往扩展板 UART_RX，GPIO44 接收扩展板 UART_TX。
-    // 扩展板用 SET0/SET1 下拉固定 UART 模式，NPD 未引出，运行期只能软件复位/软休眠。
+    // PN532 HSU 使用 UART0（115200、8N1）：模组第37脚=GPIO43（TX），第36脚=GPIO44（RX）。
+    // GPIO43 接 PN532 RX，GPIO44 接 PN532 TX；GPIO36/37 属于 R8 的 OPI PSRAM 总线。
+    // PN532 模块需选择 HSU/UART 模式；不占用 Flash 的 SPI 引脚，也不使用旧 RESET 引脚。
     constexpr int NFC_UART_TX = 43;
     constexpr int NFC_UART_RX = 44;
 }

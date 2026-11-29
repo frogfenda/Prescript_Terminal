@@ -3,6 +3,7 @@
 */
 #include "bsp/bsp_audio_i2s.h"
 #include "bsp/bsp_pins.h"
+#include "bsp/bsp_power.h"
 #include <driver/i2s.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -21,6 +22,9 @@ namespace BSP::AudioI2S
     // 【函数说明】安装 I2S0 TX 驱动，并配置 BCLK/LRCK/DOUT 引脚。
     bool Begin(uint32_t sampleRate)
     {
+        if (s_ready)
+            return true;
+        BSP::Power::SetAudioAmp(false);
         if (s_i2sMutex == NULL)
             s_i2sMutex = xSemaphoreCreateMutex();
 
@@ -37,7 +41,9 @@ namespace BSP::AudioI2S
             .use_apll = false,
             .tx_desc_auto_clear = true};
 
+        // NS4168 不需要外部 MCLK；必须显式禁用，避免省略字段后占用 GPIO0（BOOT）。
         i2s_pin_config_t pin_config = {
+            .mck_io_num = I2S_PIN_NO_CHANGE,
             .bck_io_num = Pins::I2S_BCLK,
             .ws_io_num = Pins::I2S_LRC,
             .data_out_num = Pins::I2S_DOUT,
@@ -61,8 +67,16 @@ namespace BSP::AudioI2S
         }
 
         // 清空 DMA，避免上电或重启驱动后播放到旧缓冲内容。
-        i2s_zero_dma_buffer(I2S_NUM_0);
+        err = i2s_zero_dma_buffer(I2S_NUM_0);
+        if (err != ESP_OK)
+        {
+            Serial.printf("[BSP][音频] I2S 静音缓冲准备失败：%d。\n", (int)err);
+            return false;
+        }
+        // Establish silent BCLK/LRCK/data before releasing amplifier shutdown.
+        delay(20);
         s_ready = true;
+        BSP::Power::SetAudioAmp(true);
         Serial.println("[BSP][音频] I2S0 输出已初始化。");
         return true;
     }
