@@ -9,6 +9,7 @@
 // Keep their symbols private to this registry instead of exposing them project-wide.
 extern AppBase *appStandby;
 extern AppBase *appMainMenu;
+extern AppBase *appGuideMedia;
 extern AppBase *appPrescript;
 extern AppBase *appOracle;
 extern AppBase *appSleepSetting;
@@ -62,6 +63,7 @@ AppBase* AppRegistry_Get(AppId id)
     {
         case AppId::Standby: return appStandby;
         case AppId::MainMenu: return appMainMenu;
+        case AppId::GuideMedia: return appGuideMedia;
         case AppId::Prescript: return appPrescript;
         case AppId::Loom: return appOracle;
         case AppId::SleepSetting: return appSleepSetting;
@@ -116,6 +118,7 @@ const char* AppRegistry_Name(AppId id)
     {
         case AppId::Standby: return "Standby";
         case AppId::MainMenu: return "MainMenu";
+        case AppId::GuideMedia: return "GuideMedia";
         case AppId::Prescript: return "Prescript";
         case AppId::Loom: return "Loom";
         case AppId::SleepSetting: return "SleepSetting";
@@ -179,6 +182,7 @@ void AppRegistry_InstallSystemApps()
     appManager.installApp(AppId::Gacha);
     appManager.installApp(AppId::GachaStats);
     appManager.installApp(AppId::PushNotify);
+    appManager.installApp(AppId::GuideMedia);
     // 硬币应用没有后台逻辑，安装只为在 onSystemInit 里注册 COIN 命令组。
     appManager.installApp(AppId::CoinFlip);
 }

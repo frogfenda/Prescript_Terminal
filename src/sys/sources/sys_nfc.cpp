@@ -27,12 +27,14 @@ namespace
     constexpr uint32_t kOfflineRetryMs = 2500;
     constexpr uint16_t kIdleHealthCheckLimit = 400; // 约 100 秒无卡后只读版本寄存器确认链路健康。
     constexpr uint8_t kCardErrorRecoverLimit = 3;
-    constexpr size_t kMaxRawTextLength = 768;
+    constexpr size_t kMaxRawTextLength = SysNfcCard::MaxPayloadBytes;
 
     uint16_t s_idleMissCount = 0;
     uint8_t s_cardErrorCount = 0;
     bool s_cardSessionNeedsReset = true;
-    SysNfcCard::Presence s_randomCardPresence;
+    SysNfcCard::Presence s_cardPresence;
+    SysNfcCard::SequenceHistory s_sequences;
+    SysNfcCard::RandomHistory s_randomCards;
 
     // MIFARE Classic 1K 的数据块列表；每个扇区的尾块是密钥区，绝不能当文本读取。
     constexpr uint8_t kMifareDataBlocks[] = {
@@ -293,9 +295,9 @@ namespace
      * 卡片开头常有 NDEF 头部字节，从第一个“已注册组码 + .”的位置开始取；之后按换行切成多行。
      * 来源权限由命令框架检查（例如 BIND 组不允许 NFC），这里不再做子串过滤。
      */
-    bool enqueueExtractedCommand(const String &rawText, bool &randomCard, bool completeRead = true)
+    bool enqueueExtractedCommand(const String &rawText, const uint8_t *uid, uint8_t uidLength, bool &onePerTouch, bool completeRead = true)
     {
-        randomCard = false;
+        onePerTouch = false;
         const int start = SysCommand_FindLineStart(rawText.c_str(), rawText.length());
         if (start < 0)
         {
@@ -310,24 +312,35 @@ namespace
 
         int queued = 0;
         SysNfcCard::TextSpan choices;
-        if (SysNfcCard::FindRandomPayload(rawText.c_str(), rawText.length(), start, choices))
+        const auto mode = SysNfcCard::FindPayload(rawText.c_str(), rawText.length(), start, choices);
+        if (mode != SysNfcCard::Mode::All)
         {
-            randomCard = true;
+            onePerTouch = true;
             if (!completeRead)
             {
-                Serial.println("[NFC] 随机卡未完整读取，本次不抽取。");
+                Serial.println("[NFC] 指令列表未完整读取，本次跳过。");
                 Feedback_PlayNfcReadError();
                 return false;
             }
             SysNfcCard::TextSpan command;
-            if (!SysNfcCard::PickRandomCommand(choices, esp_random(), PrescriptConst::CMD_LINE_MAX - 1, command))
+            size_t next = 0;
+            const bool random = mode == SysNfcCard::Mode::Random;
+            constexpr size_t maxBytes = PrescriptConst::CMD_LINE_MAX - 1;
+            const bool picked = random
+                ? s_randomCards.Pick(choices, uid, uidLength, esp_random(), maxBytes, command, next)
+                : SysNfcCard::PickCommand(choices, s_sequences.Position(uid, uidLength), maxBytes, command, next);
+            if (!picked)
             {
-                Serial.println("[NFC] 随机卡为空、含有格式错误的命令或单条超过511字节。");
+                Serial.println("[NFC] 指令列表为空、命令格式有误或单行超过511字节。");
                 Feedback_PlayNfcReadError();
                 return false;
             }
             if (SysCmdQueue_Push(SysCmdSource::Nfc, command.data, command.length))
+            {
                 queued = 1;
+                if (random) s_randomCards.Accepted(next);
+                else s_sequences.Advance(uid, uidLength, next);
+            }
         }
         else
         {
@@ -388,7 +401,7 @@ namespace
             // 只在两次卡片事务之间确认休眠，避免主线程把 UART 操作截断在半帧状态。
             if (s_sleepRequest)
             {
-                s_randomCardPresence.Reset();
+                s_cardPresence.Reset();
                 s_sleepAck = true;
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
@@ -428,14 +441,14 @@ namespace
 
             if (!found)
             {
-                s_randomCardPresence.Miss();
+                s_cardPresence.Miss();
                 noteIdleMiss();
                 waitForNextScan(250);
                 continue;
             }
 
             s_idleMissCount = 0;
-            if (!s_randomCardPresence.ShouldRead(uid, uidLength))
+            if (!s_cardPresence.ShouldRead(uid, uidLength))
             {
                 // 下一轮重新选择靶卡，避免已激活的卡片被误判为离场。
                 s_cardSessionNeedsReset = true;
@@ -448,7 +461,7 @@ namespace
 
             String rawText;
             bool validCommand = false;
-            bool randomCard = false;
+            bool onePerTouch = false;
 
             // 常见 MIFARE Mini/1K/4K 的 SAK 都包含 08h 位；旧功能只扫描前 1K 数据块范围。
             if ((sak & 0x08) != 0)
@@ -459,7 +472,7 @@ namespace
                 if (s_sleepRequest) continue;
                 if (readOk && !readAborted)
                 {
-                    validCommand = enqueueExtractedCommand(rawText, randomCard);
+                    validCommand = enqueueExtractedCommand(rawText, uid, uidLength, onePerTouch);
                 }
                 else
                 {
@@ -473,7 +486,7 @@ namespace
                 bool pageError = false;
                 (void)readNtagText(rawText, pageError);
                 if (s_sleepRequest) continue;
-                validCommand = enqueueExtractedCommand(rawText, randomCard, !pageError);
+                validCommand = enqueueExtractedCommand(rawText, uid, uidLength, onePerTouch, !pageError);
                 if (pageError && !validCommand)
                     noteCardReadError("NTAG 连续页读取异常");
             }
@@ -483,9 +496,9 @@ namespace
                 Feedback_PlayNfcReadError();
             }
 
-            if (validCommand && randomCard)
-                s_randomCardPresence.Accepted(uid, uidLength);
-            waitForNextScan(validCommand ? (randomCard ? 250 : 1500) : 500);
+            if (validCommand && onePerTouch)
+                s_cardPresence.Accepted(uid, uidLength);
+            waitForNextScan(validCommand ? (onePerTouch ? 250 : 1500) : 500);
         }
     }
 }

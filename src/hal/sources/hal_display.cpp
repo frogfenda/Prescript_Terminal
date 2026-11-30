@@ -324,6 +324,15 @@ void HAL_Sprite_Clear()
     textSprite.fillSprite(TFT_BLACK);
 }
 
+bool HAL_Sprite_ReadRawFrame(uint8_t *dest, size_t bytes)
+{
+    const void *frame = textSprite.getPointer();
+    if (!frame || !dest || bytes != size_t(HAL_Get_Screen_Width()) * HAL_Get_Screen_Height() * 2)
+        return false;
+    memcpy(dest, frame, bytes);
+    return true;
+}
+
 uint16_t HAL_Get_Screen_Width()
 {
     return HAL::DisplayConfig::LOGICAL_WIDTH;

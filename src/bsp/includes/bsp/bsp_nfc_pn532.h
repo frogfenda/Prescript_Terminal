@@ -24,7 +24,9 @@ namespace BSP::NfcPn532
     // 只写数据块；拒绝厂商块和扇区尾块，认证由调用方先完成。
     bool MifareWriteBlock(uint8_t block, const uint8_t data[16]);
     bool NtagReadFourPages(uint8_t startPage, uint8_t data[16]);
-    // 限定 4..15 公共用户页，兼容 Ultralight/NTAG，不触碰锁定位与配置页。
+    // GET_VERSION 识别 NTAG213/215/216，返回用户区物理字节数；其它型号返回 0。
+    uint16_t NtagDetectUserBytes();
+    // 默认仅允许 4..15；识别成功后可写当前卡的用户页，重新选卡时恢复默认范围。
     bool NtagWritePage(uint8_t page, const uint8_t data[4]);
     // 关闭 RF，PowerDown 保留 HSU 唤醒；返回芯片是否确认进入低功耗。
     bool Sleep();

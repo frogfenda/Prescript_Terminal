@@ -1,6 +1,7 @@
 // 文件：src/sys/sources/sys_audio.cpp
 // 职责：在 Core 0 后台任务中统一管理资源播放、程序音、多路混音、循环和淡入淡出。
 #include "sys/sys_audio.h"
+#include "bsp/bsp_board.h"
 #include "sys/sys_config.h"
 #include "bsp/bsp_audio_i2s.h"
 
@@ -147,7 +148,7 @@ bool validClip(const AudioClip &clip)
 
 float currentMasterGain()
 {
-    float ratio = (float)sysConfig.volume / 100.0f;
+    const float ratio = (float)sysConfig.volume / 100.0f;
     return ratio * ratio * AUDIO_MASTER_GAIN;
 }
 
@@ -669,7 +670,7 @@ bool copyAsset(const char *binding, AudioClip &outClip)
 
 void SysAudio::begin()
 {
-    if (g_audioTask != nullptr)
+    if (BSP::Board::SilentPeripherals || g_audioTask != nullptr)
         return;
 
     if (g_commandQueue == nullptr)
@@ -947,6 +948,7 @@ void SysAudio::stopWAV()
 
 void SysAudio_Sleep()
 {
+    if (BSP::Board::SilentPeripherals) return;
     if (g_audioTask != nullptr && g_audioEvents != nullptr)
     {
         xEventGroupClearBits(g_audioEvents, AUDIO_EVENT_SUSPENDED);
@@ -969,6 +971,7 @@ void SysAudio_Sleep()
 
 void SysAudio_Wakeup()
 {
+    if (BSP::Board::SilentPeripherals) return;
     BSP::AudioI2S::Wakeup();
     AudioCommand command;
     command.type = AudioCommandType::Resume;

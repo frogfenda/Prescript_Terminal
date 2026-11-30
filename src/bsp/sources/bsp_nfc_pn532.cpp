@@ -19,6 +19,7 @@ namespace
     bool s_uartStarted = false;
     bool s_ready = false;
     uint8_t s_target = 0;
+    uint8_t s_lastUserPage = 15;
     struct CommandStatus
     {
         uint8_t command = 0;
@@ -273,6 +274,7 @@ namespace BSP::NfcPn532
         if (sak) *sak = 0;
         if (atqa) { atqa[0] = 0; atqa[1] = 0; }
         if (!lock || !s_ready || !uid || !uidLen || !sak) return false;
+        s_lastUserPage = 15;
         s_target = 0;
         const uint8_t cmd[] = {0x4A, 0x01, 0x00};
         uint8_t response[80] = {};
@@ -293,6 +295,7 @@ namespace BSP::NfcPn532
         BusLock lock;
         if (atqb) memset(atqb, 0, 12);
         if (!lock || !s_ready || !atqb) return false;
+        s_lastUserPage = 15;
         s_target = 0;
         // 106 kbps Type B，AFI=0（所有应用），使用默认时隙轮询。
         const uint8_t cmd[] = {0x4A, 0x01, 0x03, 0x00};
@@ -330,6 +333,28 @@ namespace BSP::NfcPn532
         return lock && readCardData(startPage, data);
     }
 
+    uint16_t NtagDetectUserBytes()
+    {
+        BusLock lock;
+        if (!lock || !s_ready || !s_target) return 0;
+        s_lastUserPage = 15;
+        // InCommunicateThru carries GET_VERSION verbatim (60h is also Classic AUTH A).
+        const uint8_t cmd[] = {0x42, 0x60};
+        uint8_t reply[11] = {};
+        const uint8_t prefix[] = {0x00, 0x04, 0x04, 0x02, 0x01, 0x00};
+        if (command(cmd, sizeof(cmd), reply, sizeof(reply)) != sizeof(reply) ||
+            reply[2] != 0 || memcmp(reply + 3, prefix, sizeof(prefix)) || reply[10] != 0x03)
+            return 0;
+        switch (reply[9])
+        {
+        case 0x0F: s_lastUserPage = 39; break;
+        case 0x11: s_lastUserPage = 129; break;
+        case 0x13: s_lastUserPage = 225; break;
+        default: return 0;
+        }
+        return (s_lastUserPage - 3) * 4;
+    }
+
     bool MifareWriteBlock(uint8_t block, const uint8_t data[16])
     {
         BusLock lock;
@@ -345,7 +370,7 @@ namespace BSP::NfcPn532
     bool NtagWritePage(uint8_t page, const uint8_t data[4])
     {
         BusLock lock;
-        if (!lock || !s_ready || !s_target || !data || page < 4 || page > 15) return false;
+        if (!lock || !s_ready || !s_target || !data || page < 4 || page > s_lastUserPage) return false;
         uint8_t cmd[8] = {0x40, s_target, 0xA2, page};
         memcpy(cmd + 4, data, 4);
         uint8_t response[3] = {};

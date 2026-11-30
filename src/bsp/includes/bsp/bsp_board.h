@@ -7,6 +7,11 @@
 
 namespace BSP::Board
 {
+#ifdef PRESCRIPT_SILENT_PERIPHERALS
+    constexpr bool SilentPeripherals = true;
+#else
+    constexpr bool SilentPeripherals = false;
+#endif
     // 【函数说明】最早期板级入口。适合放置不依赖 SYS/HAL 的无状态硬件准备动作。
     void BeginEarly();
 

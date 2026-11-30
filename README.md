@@ -30,9 +30,43 @@ PUSH.TEXT:向身边的人说声谢谢。
 ```
 
 每次靠近随机选择一行，通过原命令框架显示；持续贴卡只触发一次，连续三次寻卡未发现卡片后允许再次触发。
-抽取允许重复，正文内换行使用协议转义 `\n`。设备休眠时先用按键唤醒。
-未带 `NFC.RANDOM` 标记的卡继续按原顺序执行全部请求。
+每轮中每行各抽一次，成功入队后计数，抽完再开始下一轮。设备在本次开机期间分别记住最近 16 张随机卡的进度；改写指令列表后重新开始。正文内换行使用协议转义 `\n`。设备休眠时先用按键唤醒。
+普通多行卡会在一次读卡中按顺序提交全部请求。`NFC.SEQUENCE` 则每次触碰只提交一行。
 当前 MIFARE Classic 扫描数据块4～62（跳过密钥块），共720字节；NTAG/Ultralight最多扫描页4～63，
-仍受卡片实际容量限制。随机卡标记和各行请求头也占容量，单行请求最多511字节；UTF-8常见汉字通常占3字节。
+仍受卡片实际容量限制。模式标记和各行请求头也占容量，单行请求最多511字节；UTF-8常见汉字通常占3字节。
+
+### 用户引导媒体命令
+
+`MEDIA` 使用蓝牙与 NFC 共用的行协议。可以把下面的命令写入 NFC 卡，也可以通过已配对的 BLE 客户端发送同一行。卡里只保存命令和路径，媒体文件保存在终端。
+
+| 命令示例 | 行为 |
+| --- | --- |
+| `MEDIA.IMAGE:rom/boot` | 显示固件内置的终端徽记 |
+| `MEDIA.IMAGE:little/common/standby.bin` | 显示 LittleFS 的全屏待机图 |
+| `MEDIA.IMAGE:fat/coin/images/heads.bin` | 居中显示外部 Flash 上已有的硬币图片 |
+| `MEDIA.AUDIO:little/guide/ready.wav:ONCE` | 播放一次提示音，省略模式也是单次播放 |
+| `MEDIA.AUDIO:fat/sea/audio/rain.wav:LOOP` | 循环播放，直到收到停止或新的音频命令 |
+| `MEDIA.ANIM:rom/boot` | 显示“接收指令”，加载并播放内置动画，结束后返回原页面 |
+| `MEDIA.ANIM:fat/guide/intro.gif:little/guide/ready.wav` | 播放外部 GIF，可选的第二个路径指定伴音 |
+| `MEDIA.ANIM:fat/guide/character3.gif:fat/guide/green-dj.wav:LOOP` | 配乐播放一次，动图重复播放，音乐结束时返回原页面。提前离开会停止伴音。 |
+| `MEDIA.STOP` | 关闭引导画面并停止引导音频 |
+
+`fat/` 对应外部 Flash 的 `/Resources/`，`little/` 对应内部 LittleFS 根目录。自备 GIF 放入表中对应的位置即可；`ready.wav` 已放入项目的 `data/guide/`，需要设备安装含此文件的 LittleFS 镜像。WAV 使用单声道、44100 Hz、16 位 PCM。GIF 画布最大为 428 × 142 像素，按原尺寸居中；`MEDIA.IMAGE` 也可以显示 GIF 的第一帧。无头 RGB565 图片支持现有全屏待机图格式和不超过 142 × 142 的正方形资源格式。
+
+轻按旋钮可离开画面。伴音随动画结束、被替换或离开而停止。单独发起的音频可在切换引导画面后继续播放。临时静音构建仍显示图像和动画，带音频的有效命令返回 `MUTED`。
+
+下面是一张按三次推进的引导卡，卡内使用真实换行。第三步之后再碰一次回到第一步。进度按卡片 UID 分开，设备在本次开机期间记住最近使用的 16 张顺序卡。指令入队成功才推进，持续贴卡只算一次。把首行换成 `NFC.RANDOM` 即可每轮按随机顺序触发这三条指令。
+
+```text
+NFC.SEQUENCE
+MEDIA.IMAGE:rom/boot
+MEDIA.ANIM:rom/boot:little/guide/ready.wav
+PUSH.TEXT:请短按旋钮，查看下一步提示。
+```
+
+#### FAT 引导素材
+
+将 `guide-fat.zip` 解压至外部 FAT 根目录。角色动画为 `character1.gif`、`character3.gif` 和 `character4.gif`，例如 `MEDIA.ANIM:fat/guide/character1.gif`。两段配乐分别使用 `MEDIA.AUDIO:fat/guide/bangyou.wav` 和 `MEDIA.AUDIO:fat/guide/green-dj.wav` 播放。
+
 <n>It's a pre-release version,extermely unstable.Most functions are fullfilled rn yet the project might stil undergo some major changes either codes or hardware.
 A more detailed readme will be added once the project is fully compeleted.<n>

@@ -90,6 +90,7 @@ void HAL_Draw_Pixel(int32_t x, int32_t y, uint16_t color);
 void HAL_Sprite_PushImage(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t* data);
 /** 按文件原始字节序复制一行 RGB565 到 Sprite，供无头 RGB565 资源加载使用。 */
 void HAL_Sprite_CopyRawRow(uint16_t y, const uint8_t *data, size_t byte_count);
+bool HAL_Sprite_ReadRawFrame(uint8_t *dest, size_t bytes);
 void HAL_Sprite_Clear(void);
 
 void HAL_Sleep_Enter_Prepare();

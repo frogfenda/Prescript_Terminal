@@ -5,19 +5,20 @@
 #include "sys/sys_haptic.h"
 #include "sys/sys_config.h"
 #include "bsp/bsp_tm6605.h"
+#include "bsp/bsp_board.h"
 
 SysHaptic sysHaptic;
 
 void SysHaptic::begin()
 {
-    BSP::Tm6605::Begin();
+    if (!BSP::Board::SilentPeripherals) BSP::Tm6605::Begin();
 }
 
 namespace
 {
     void playSemantic(BSP::Tm6605::SemanticEffect effect, bool force = false)
     {
-        if (!sysConfig.haptic_enable)
+        if (BSP::Board::SilentPeripherals || !sysConfig.haptic_enable)
             return;
 
         BSP::Tm6605::PlaySemantic(effect, sysConfig.haptic_intensity, force);
@@ -39,10 +40,10 @@ void SysHaptic::playDecodeSuccess()
 
 void SysHaptic_Sleep()
 {
-    BSP::Tm6605::Sleep();
+    if (!BSP::Board::SilentPeripherals) BSP::Tm6605::Sleep();
 }
 
 void SysHaptic_Wakeup()
 {
-    BSP::Tm6605::Wakeup();
+    if (!BSP::Board::SilentPeripherals) BSP::Tm6605::Wakeup();
 }

@@ -2,6 +2,7 @@
 【模块职责】板级电源与简单 GPIO 控制实现。所有背光、功放、电池检测引脚的直接读写都收束在这里。
 */
 #include "bsp/bsp_power.h"
+#include "bsp/bsp_board.h"
 #include "bsp/bsp_pins.h"
 #include "driver/gpio.h"
 
@@ -14,6 +15,12 @@ namespace BSP::Power
          * GPIO7 接 NS4168 CTRL：低电平持续超过 100us 进入关断，高电平退出关断并选择右声道。
          * SYS 混音器把单声道复制到左右两个 I2S 时隙，因此选择右声道不会丢失音频。
          */
+        if (Board::SilentPeripherals)
+        {
+            // BeginEarly already latched GPIO7 low. Keep that hold through wake and playback requests.
+            Serial.println("[BSP] Silent firmware: amplifier and haptics disabled.");
+            return;
+        }
         pinMode(Pins::AUDIO_AMP_CTRL, OUTPUT);
         SetAudioAmp(false);
         Serial.println("[BSP][电源] 功放保持静音，等待 I2S 就绪。");
@@ -31,6 +38,7 @@ namespace BSP::Power
     // 【函数说明】设置 NS4168 控制脚；高电平工作、低电平关断。
     void SetAudioAmp(bool on)
     {
+        if (Board::SilentPeripherals) return;
         gpio_num_t pin = (gpio_num_t)Pins::AUDIO_AMP_CTRL;
         gpio_set_level(pin, on ? 1 : 0);
         gpio_hold_dis(pin);
@@ -50,7 +58,8 @@ namespace BSP::Power
     void ReleaseBacklightAndAudio()
     {
         gpio_hold_dis((gpio_num_t)Pins::BACKLIGHT);
-        gpio_hold_dis((gpio_num_t)Pins::AUDIO_AMP_CTRL);
+        if (!Board::SilentPeripherals)
+            gpio_hold_dis((gpio_num_t)Pins::AUDIO_AMP_CTRL);
     }
 
     // 【函数说明】初始化电池检测相关引脚。

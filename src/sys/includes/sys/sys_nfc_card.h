@@ -12,10 +12,40 @@ namespace SysNfcCard
         size_t length;
     };
 
-    // 随机卡首行标记为 NFC.RANDOM，后面每个非空行是一条原有格式的命令。
+    // NFC.RANDOM 与 NFC.SEQUENCE 后的每个非空行均为一条协议命令。
     // 只在第一个已注册命令之前寻找标记，兼容 NDEF 前导字节。
-    bool FindRandomPayload(const char *text, size_t length, size_t firstCommandOffset, TextSpan &payload);
-    bool PickRandomCommand(TextSpan payload, uint32_t randomValue, size_t maxCommandBytes, TextSpan &command);
+    enum class Mode { All, Random, Sequence };
+    Mode FindPayload(const char *text, size_t length, size_t firstCommandOffset, TextSpan &payload);
+    bool PickCommand(TextSpan payload, uint32_t index, size_t maxCommandBytes, TextSpan &command, size_t &next);
+
+    // The shortest command is "A.B"; including separators, 768 bytes fit at most 192 options.
+    constexpr size_t MaxPayloadBytes = 768;
+    class RandomHistory
+    {
+    public:
+        bool Pick(TextSpan payload, const uint8_t *uid, uint8_t length, uint32_t random,
+                  size_t maxCommandBytes, TextSpan &command, size_t &index);
+        void Accepted(size_t index);
+    private:
+        struct Entry {
+            uint8_t uid[10], length;
+            uint32_t content;
+            uint8_t used[MaxPayloadBytes / 4 / 8];
+            size_t drawn;
+        };
+        Entry entries_[16] = {};
+    };
+
+    // Keep progress for the 16 most recently advanced cards during this boot.
+    class SequenceHistory
+    {
+    public:
+        size_t Position(const uint8_t *uid, uint8_t length) const;
+        void Advance(const uint8_t *uid, uint8_t length, size_t next);
+    private:
+        struct Entry { uint8_t uid[10], length; size_t next; };
+        Entry entries_[16] = {};
+    };
 
     class Presence
     {

@@ -39,7 +39,7 @@ void Feedback_PlayGlitch()
 
 void Feedback_PlayAlertPulse()
 {
-    sysHaptic.playAlert();
+    sysHaptic.playConfirm();
     sysAudio.playTone(2500, 50);
 }
 
@@ -48,7 +48,7 @@ void Feedback_PlayAlertSequence()
     sysAudio.playTone(1500, 200);
     sysAudio.playTone(1500, 200, 150);
     sysAudio.playTone(2500, 600, 300);
-    sysHaptic.playAlert();
+    sysHaptic.playConfirm();
 }
 
 void Feedback_PlayDecodeComplete()

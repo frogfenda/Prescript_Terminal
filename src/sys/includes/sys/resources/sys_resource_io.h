@@ -1,5 +1,5 @@
 /*
-【模块职责】为 FATFS 应用资源提供统一的只读打开、WAV 校验加载和 RGB565 校验加载能力。
+【模块职责】从 FATFS 或 LittleFS 打开只读资源、校验并加载 WAV 和 RGB565 图片。
 【调用关系】各资源域在启动预热或语言切换时调用；本模块只依赖 HAL 的 FAT 所有权状态和 SysAudio 的 AudioClip 描述。
 【重要约束】本模块不解析任何业务 JSON、不注册音频、不决定绘制或播放；成功返回的 PSRAM 内存由输出资源对象独占持有。
 */
@@ -9,13 +9,14 @@
 #include <FS.h>
 #include "sys/sys_audio.h"
 
-/** FATFS只读资源路径；当前所有应用资源都必须位于 /Resources 之下，不提供旧目录回退。 */
+/** 默认路径位于外挂 Flash 的 /Resources；内部资源显式选择 LittleFS。 */
 struct SysResourcePath
 {
     const char *path;
+    bool littleFs;
 
     // 显式构造函数兼容当前GCC 8.4/C++11；带默认成员初始化的结构体不能稳定使用聚合花括号传参。
-    SysResourcePath(const char *resourcePath = nullptr) : path(resourcePath)
+    SysResourcePath(const char *resourcePath = nullptr, bool internal = false) : path(resourcePath), littleFs(internal)
     {
     }
 };
@@ -78,8 +79,9 @@ struct SysLoadedRgb565Asset
 
 namespace SysResourceIO
 {
+    size_t ReadFullyCooperatively(fs::File &file, uint8_t *buffer, size_t bytes);
     /**
-     * 【接口说明】打开 /Resources 目录下的一份 FATFS 文件。
+     * 【接口说明】从路径指定的文件系统打开一份资源。
      * 【参数】label 只用于中文日志；resolvedPath 可选，成功时返回实际命中的运行时路径。
      * 【返回值】FAT 未由 ESP 挂载、路径无效或当前文件不存在时返回 false。
      * 【线程约束】只能在启动流程或 Arduino 主循环调用，不能从任务回调或中断调用。

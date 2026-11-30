@@ -1,14 +1,15 @@
 /*
-【模块职责】实现 FATFS 通用只读资源加载，统一处理挂载检查、/Resources 路径、PSRAM分配和格式错误。
+【模块职责】实现 FATFS 与 LittleFS 的只读资源加载、PSRAM 分配和格式校验。
 【实现边界】这里只理解文件格式，不理解 Prescript、Sea、Coin、Gacha 等业务含义。
 */
 #include "sys/resources/sys_resource_io.h"
 
 #include "hal/hal_fat_storage.h"
+#include <LittleFS.h>
 #include <math.h>
 #include <string.h>
 
-namespace
+namespace SysResourceIO
 {
     /**
      * 分块把已打开文件的指定字节完整读入目标缓冲区。
@@ -41,7 +42,10 @@ namespace
         }
         return totalRead;
     }
+}
 
+namespace
+{
     uint32_t ReadU32LE(const uint8_t *p)
     {
         return ((uint32_t)p[0]) |
@@ -193,7 +197,7 @@ namespace
             return false;
         }
 
-        const size_t readBytes = ReadFullyCooperatively(file, (uint8_t *)buffer, expectedBytes);
+        const size_t readBytes = SysResourceIO::ReadFullyCooperatively(file, (uint8_t *)buffer, expectedBytes);
         file.close();
         if (readBytes != expectedBytes)
         {
@@ -238,7 +242,7 @@ bool SysResourceIO::OpenRead(const SysResourcePath &resourcePath,
         *resolvedPath = "";
 
     const char *safeLabel = (label && label[0] != '\0') ? label : "未命名资源";
-    if (!HAL::FatStorage::IsMountedForEsp())
+    if (!resourcePath.littleFs && !HAL::FatStorage::IsMountedForEsp())
     {
         Serial.printf("[资源IO] FATFS未由ESP挂载，无法读取%s。\n", safeLabel);
         return false;
@@ -247,7 +251,8 @@ bool SysResourceIO::OpenRead(const SysResourcePath &resourcePath,
     if (!resourcePath.path || resourcePath.path[0] == '\0')
         return false;
 
-    fs::File candidate = HAL::FatStorage::FileSystem().open(resourcePath.path, FILE_READ);
+    fs::FS &storage = resourcePath.littleFs ? static_cast<fs::FS &>(LittleFS) : HAL::FatStorage::FileSystem();
+    fs::File candidate = storage.open(resourcePath.path, FILE_READ);
     if (!candidate || candidate.isDirectory())
     {
         if (candidate)
