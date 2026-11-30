@@ -27,6 +27,11 @@ public:
 
     size_t write(uint8_t value) override;
     size_t write(const uint8_t *buffer, size_t size) override;
+    /**
+     * 【接口说明】协议回包专用的原子非阻塞写入：先尝试刷出积压字节，仅当环形缓冲剩余空间足以
+     * 完整容纳 prefix + data 时才一次性入队并刷出，绝不覆写未发字节；空间不足时返回 false。
+     */
+    bool writePacketIfSpace(const uint8_t *prefix, size_t prefixLen, const uint8_t *data, size_t dataLen);
     void flush() override;
 
 private:

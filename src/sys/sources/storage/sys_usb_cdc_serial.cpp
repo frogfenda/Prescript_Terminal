@@ -96,6 +96,37 @@ size_t BufferedUSBCDC::write(const uint8_t *buffer, size_t size)
     return size;
 }
 
+bool BufferedUSBCDC::writePacketIfSpace(const uint8_t *prefix, size_t prefixLen, const uint8_t *data, size_t dataLen)
+{
+    if (xPortInIsrContext())
+        return false;
+
+    const size_t total = prefixLen + dataLen;
+    if (total == 0)
+        return true;
+    if (total > TX_BUFFER_SIZE || !ensureLock())
+        return false;
+
+    if (xSemaphoreTake(bufferLock_, portMAX_DELAY) != pdTRUE)
+        return false;
+
+    flushBufferedLocked();
+    if (TX_BUFFER_SIZE - txCount_ < total)
+    {
+        xSemaphoreGive(bufferLock_);
+        return false;
+    }
+
+    if (prefix && prefixLen > 0)
+        bufferLocked(prefix, prefixLen);
+    if (data && dataLen > 0)
+        bufferLocked(data, dataLen);
+    flushBufferedLocked();
+
+    xSemaphoreGive(bufferLock_);
+    return true;
+}
+
 void BufferedUSBCDC::flush()
 {
     if (!ensureLock())

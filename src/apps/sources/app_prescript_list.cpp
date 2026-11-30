@@ -14,6 +14,8 @@
 - 删除交互改为“短按进入确认 → 短按继续删除 → 长按取消删除”，与用户当前交互约定一致。
 */
 #include "sys/resources/sys_ordinary_prescripts.h"
+#include "sys/resources/sys_specials.h"
+#include "sys/resources/sys_oracle.h"
 #include "sys/app_base.h"
 #include "sys/app_manager.h"
 #include "sys/resources/sys_prescript.h"
@@ -27,29 +29,9 @@
 #include "ui/ui_theme.h"
 #include "ui/ui_frame.h"
 
-// 旧协议保留按正文操作，内部改用稳定ID提交；保存失败必须回报，不能先修改UI再假报成功。
 static void Prescript_RegisterCommands();
-static SysOpResult DBArchive_AddText(SystemLang_t lang, const String &text)
-{
-    String normalized = text; normalized.replace('\n', ' '); normalized.trim();
-    auto result = SysOrdinaryPrescripts::Add(lang, normalized);
-    if (result.ok()) SysCommand_NotifyChanged("PRE");
-    return result;
-}
-static SysOpResult DBArchive_DeleteText(SystemLang_t lang, const String &text)
-{
-    String normalized = text; normalized.replace('\n', ' '); normalized.trim();
-    if (normalized.isEmpty()) return SysOpResult::Error("EMPTY_TEXT");
-    for (size_t i = 0; i < SysOrdinaryPrescripts::Count(lang); ++i) {
-        const auto *item = SysOrdinaryPrescripts::At(lang, i);
-        if (item && item->text == normalized) {
-            auto result = SysOrdinaryPrescripts::Delete(lang, item->id);
-            if (result.ok()) SysCommand_NotifyChanged("PRE");
-            return result;
-        }
-    }
-    return SysOpResult::Error("NOT_FOUND");
-}
+static void EmitLibChanged(const char *kind, SystemLang_t lang, const PrescriptId &library_id,
+                           uint32_t revision, const char *op, const PrescriptId *item_id);
 
 class AppPrescriptList : public AppBase
 {
@@ -310,9 +292,14 @@ private:
         SYS_SOUND_GLITCH();
         delay(220);
 
-        const auto result = SysOrdinaryPrescripts::Delete(appManager.getLanguage(), m_delete_id);
-        if (result.ok()) SysCommand_NotifyChanged("PRE");
-        else Serial.printf("[指令档案] 删除未提交：%s。\n", result.code);
+        const SystemLang_t lang = appManager.getLanguage();
+        const PrescriptId deleted_id = m_delete_id;
+        const auto result = SysOrdinaryPrescripts::Delete(lang, deleted_id);
+        if (result.ok())
+            EmitLibChanged("ordinary", lang, SysOrdinaryPrescripts::LibraryId(lang),
+                           SysOrdinaryPrescripts::Revision(lang), "delete", &deleted_id);
+        else
+            Serial.printf("[指令档案] 删除未提交：%s。\n", result.code);
         m_delete_failed = !result.ok();
         m_delete_in_use = !strcmp(result.code, "IN_USE");
 
@@ -434,51 +421,842 @@ public:
 AppPrescriptList instancePrescriptList;
 AppBase *appPrescriptList = &instancePrescriptList;
 
-// ===== 【蓝牙命令区】PRE 指令档案 =====
-// 处理函数只把参数交给指令档案业务入口；语言锁由框架按 CMD_LANG_LOCKED 统一检查。
+// ===== 【蓝牙命令区】LIB 指令库管理 =====
+// 统一管理 ordinary / special / oracle 三类独立库（LIB 组 v1），替代已移除的 PRE 组。
+// 仅做协议参数校验 → 业务库调用 → 回包与 LIB.CHANGED 事件发布。
 
-static const SysCmdArgSpec kPreTextArgs[] = {
-    SYS_ARG_CHOICE("lang", "ZH|EN"),
-    SYS_ARG_REST("text", 1, 0, ARG_TRIM),
+enum class LibKind : uint8_t
+{
+    Ordinary = 0,
+    Special = 1,
+    Oracle = 2,
 };
 
-static SystemLang_t PreArgLang(const SysCmdArgs &args)
+static const char *LibKindName(LibKind kind)
 {
-    return args.choice(0) == 0 ? LANG_ZH : LANG_EN;
+    switch (kind)
+    {
+    case LibKind::Ordinary: return "ordinary";
+    case LibKind::Special: return "special";
+    case LibKind::Oracle: return "oracle";
+    }
+    return "ordinary";
 }
 
-// PRE.ADD：向指定语言的指令库追加一条。
-static void Cmd_PreAdd(SysCmdCtx &ctx, const SysCmdArgs &args)
+static void EmitLibChanged(const char *kind, SystemLang_t lang, const PrescriptId &library_id,
+                           uint32_t revision, const char *op, const PrescriptId *item_id)
 {
-    ctx.ack(DBArchive_AddText(PreArgLang(args), args.string(1)));
+    JsonDocument event(SysPsramJsonAllocator::Instance());
+    event["kind"] = kind;
+    event["lang"] = TerminalLang::Code(lang);
+    event["library_id"] = library_id.empty() ? String("") : library_id.string();
+    event["revision"] = revision;
+    event["op"] = op;
+    event["id"] = (item_id && !item_id->empty()) ? item_id->string() : String("");
+    if (!event.overflowed())
+        SysCommand_Event("LIB.CHANGED", event);
 }
 
-// PRE.DEL：从指定语言的指令库删除第一条相同文本。
-static void Cmd_PreDel(SysCmdCtx &ctx, const SysCmdArgs &args)
+static bool LibParsePayload(SysCmdCtx &ctx, const SysCmdArgs &args, JsonDocument &doc)
 {
-    ctx.ack(DBArchive_DeleteText(PreArgLang(args), args.string(1)));
-}
-
-// PRE.LIST：当前界面语言指令库的第 index 条 → {"t"}。
-static bool Stream_PreList(uint16_t index, JsonDocument &out)
-{
-    const auto *item = SysOrdinaryPrescripts::At(appManager.getLanguage(), index);
-    if (!item) return false;
-    out["t"] = item->text.c_str();
+    const auto err = deserializeJson(doc, args.jsonPayload(), args.jsonLength());
+    if (err == DeserializationError::NoMemory || doc.overflowed())
+    {
+        ctx.error("OUT_OF_MEMORY");
+        return false;
+    }
+    if (err || !doc.is<JsonObject>())
+    {
+        ctx.error("ARG_FORMAT", "payload");
+        return false;
+    }
     return true;
 }
 
-static const SysCmdSpec kPreCmds[] = {
-    {"LIST", nullptr, 0, CMD_SYNC, nullptr, Stream_PreList},
-    {"ADD", kPreTextArgs, SYS_COUNT_OF(kPreTextArgs), CMD_LANG_LOCKED, Cmd_PreAdd, nullptr},
-    {"DEL", kPreTextArgs, SYS_COUNT_OF(kPreTextArgs), CMD_LANG_LOCKED, Cmd_PreDel, nullptr},
+static bool LibParseKind(SysCmdCtx &ctx, JsonVariantConst val, bool required, bool &has_out, LibKind &out)
+{
+    has_out = false;
+    if (val.isUnbound() || val.isNull())
+    {
+        if (required)
+        {
+            ctx.error("ARG_MISSING", "kind");
+            return false;
+        }
+        return true;
+    }
+    if (!val.is<const char *>())
+    {
+        ctx.error("ARG_FORMAT", "kind");
+        return false;
+    }
+    const char *s = val.as<const char *>();
+    if (strcmp(s, "ordinary") == 0) out = LibKind::Ordinary;
+    else if (strcmp(s, "special") == 0) out = LibKind::Special;
+    else if (strcmp(s, "oracle") == 0) out = LibKind::Oracle;
+    else
+    {
+        ctx.error("UNSUPPORTED_KIND", s);
+        return false;
+    }
+    has_out = true;
+    return true;
+}
+
+static bool LibParseLang(SysCmdCtx &ctx, JsonVariantConst val, bool required, bool check_lock,
+                         bool &has_out, SystemLang_t &out)
+{
+    has_out = false;
+    if (val.isUnbound() || val.isNull())
+    {
+        if (required)
+        {
+            ctx.error("ARG_MISSING", "lang");
+            return false;
+        }
+        return true;
+    }
+    if (!val.is<const char *>())
+    {
+        ctx.error("ARG_FORMAT", "lang");
+        return false;
+    }
+    const char *s = val.as<const char *>();
+    if (strcmp(s, "ZH") == 0) out = LANG_ZH;
+    else if (strcmp(s, "EN") == 0) out = LANG_EN;
+    else
+    {
+        ctx.error("ARG_RANGE", "lang");
+        return false;
+    }
+    if (check_lock && !TerminalLang::Accepts(out))
+    {
+        ctx.error("LANG_LOCKED", TerminalLang::Code(TerminalLang::DEFAULT_LANG));
+        return false;
+    }
+    has_out = true;
+    return true;
+}
+
+static bool LibParseUuid(SysCmdCtx &ctx, JsonVariantConst val, PrescriptId &out)
+{
+    if (val.isUnbound() || val.isNull())
+    {
+        ctx.error("ARG_MISSING", "id");
+        return false;
+    }
+    if (!val.is<const char *>() || !out.parse(val.as<const char *>()))
+    {
+        ctx.error("ARG_FORMAT", "id");
+        return false;
+    }
+    return true;
+}
+
+static bool LibParseExpectedRevision(SysCmdCtx &ctx, JsonVariantConst val, bool required,
+                                     bool &has_out, uint32_t &out)
+{
+    has_out = false;
+    out = 0;
+    if (val.isUnbound() || val.isNull())
+    {
+        if (required)
+        {
+            ctx.error("ARG_MISSING", "expected_revision");
+            return false;
+        }
+        return true;
+    }
+    if (!val.is<int64_t>())
+    {
+        ctx.error("ARG_FORMAT", "expected_revision");
+        return false;
+    }
+    const int64_t raw = val.as<int64_t>();
+    if (raw < 0 || raw > static_cast<int64_t>(UINT32_MAX))
+    {
+        ctx.error("ARG_RANGE", "expected_revision");
+        return false;
+    }
+    has_out = true;
+    out = static_cast<uint32_t>(raw);
+    return true;
+}
+
+struct LibMetaSnapshot
+{
+    bool loaded = false;
+    bool ready = false;
+    PrescriptId library_id;
+    uint32_t revision = 0;
+    size_t count = 0;
 };
 
-static const SysCmdGroup kPreGroup = {"PRE", 1, SRC_ALL, kPreCmds, SYS_COUNT_OF(kPreCmds)};
+static LibMetaSnapshot LibReadMeta(LibKind kind, SystemLang_t lang)
+{
+    LibMetaSnapshot snap;
+    if (!TerminalLang::Accepts(lang))
+        return snap;
+    switch (kind)
+    {
+    case LibKind::Ordinary:
+        snap.loaded = true;
+        snap.ready = SysOrdinaryPrescripts::Ready(lang);
+        snap.library_id = SysOrdinaryPrescripts::LibraryId(lang);
+        snap.revision = SysOrdinaryPrescripts::Revision(lang);
+        snap.count = SysOrdinaryPrescripts::Count(lang);
+        break;
+    case LibKind::Special:
+        snap.loaded = sysSpecials.isLoaded(lang);
+        snap.ready = sysSpecials.ready(lang);
+        if (snap.ready)
+        {
+            snap.library_id = sysSpecials.libraryId();
+            snap.revision = sysSpecials.revision();
+            snap.count = sysSpecials.count();
+        }
+        break;
+    case LibKind::Oracle:
+        snap.loaded = sysOracle.isLoaded(lang);
+        snap.ready = sysOracle.ready(lang);
+        if (snap.ready)
+        {
+            snap.library_id = sysOracle.libraryId();
+            snap.revision = sysOracle.revision();
+            snap.count = sysOracle.count();
+        }
+        break;
+    }
+    return snap;
+}
+
+static bool LibEnsureReady(SysCmdCtx &ctx, LibKind kind, SystemLang_t lang, LibMetaSnapshot &meta)
+{
+    meta = LibReadMeta(kind, lang);
+    if (!meta.loaded)
+    {
+        ctx.error("LANG_NOT_LOADED");
+        return false;
+    }
+    if (!meta.ready)
+    {
+        ctx.error("STORAGE_UNAVAILABLE");
+        return false;
+    }
+    return true;
+}
+
+static const PrescriptContent *LibFindItem(LibKind kind, SystemLang_t lang, const PrescriptId &id)
+{
+    switch (kind)
+    {
+    case LibKind::Ordinary: return SysOrdinaryPrescripts::Find(lang, id);
+    case LibKind::Special: return sysSpecials.ready(lang) ? sysSpecials.find(id) : nullptr;
+    case LibKind::Oracle: return sysOracle.ready(lang) ? sysOracle.find(id) : nullptr;
+    }
+    return nullptr;
+}
+
+static const PrescriptContent *LibItemAt(LibKind kind, SystemLang_t lang, size_t index)
+{
+    switch (kind)
+    {
+    case LibKind::Ordinary: return SysOrdinaryPrescripts::At(lang, index);
+    case LibKind::Special: return sysSpecials.ready(lang) ? sysSpecials.at(index) : nullptr;
+    case LibKind::Oracle: return sysOracle.ready(lang) ? sysOracle.at(index) : nullptr;
+    }
+    return nullptr;
+}
+
+// LIB.INFO：查询全部或指定 kind/lang 的独立库元数据。
+static void Cmd_LibInfo(SysCmdCtx &ctx, const SysCmdArgs &args)
+{
+    bool has_kind = false;
+    bool has_lang = false;
+    LibKind filter_kind = LibKind::Ordinary;
+    SystemLang_t filter_lang = LANG_ZH;
+
+    if (args.hasJsonPayload())
+    {
+        JsonDocument req(SysPsramJsonAllocator::Instance());
+        if (!LibParsePayload(ctx, args, req))
+            return;
+        if (!LibParseKind(ctx, req["kind"], false, has_kind, filter_kind))
+            return;
+        if (!LibParseLang(ctx, req["lang"], false, false, has_lang, filter_lang))
+            return;
+    }
+
+    const LibKind kinds[] = {LibKind::Ordinary, LibKind::Special, LibKind::Oracle};
+    const SystemLang_t langs[] = {LANG_ZH, LANG_EN};
+    uint32_t emitted = 0;
+
+    for (LibKind k : kinds)
+    {
+        if (has_kind && k != filter_kind)
+            continue;
+        for (SystemLang_t l : langs)
+        {
+            if (has_lang && l != filter_lang)
+                continue;
+            const LibMetaSnapshot meta = LibReadMeta(k, l);
+            JsonDocument row(SysPsramJsonAllocator::Instance());
+            row["kind"] = LibKindName(k);
+            row["lang"] = TerminalLang::Code(l);
+            row["ready"] = meta.ready;
+            row["loaded"] = meta.loaded;
+            row["library_id"] = meta.library_id.empty() ? String("") : meta.library_id.string();
+            row["revision"] = meta.revision;
+            row["count"] = static_cast<uint32_t>(meta.count);
+            row["schema_version"] = 2;
+            if (row.overflowed())
+            {
+                ctx.error("OUT_OF_MEMORY");
+                return;
+            }
+            if (!ctx.data(row))
+                return;
+            ++emitted;
+        }
+    }
+    ctx.ok("END", String(static_cast<unsigned long>(emitted)));
+}
+
+// LIB.LIST：按 offset/limit + expected_revision 分页读取内容列表，末尾附 meta 汇总行。
+static void Cmd_LibList(SysCmdCtx &ctx, const SysCmdArgs &args)
+{
+    JsonDocument req(SysPsramJsonAllocator::Instance());
+    if (!LibParsePayload(ctx, args, req))
+        return;
+
+    bool has_kind = false, has_lang = false, has_rev = false;
+    LibKind kind = LibKind::Ordinary;
+    SystemLang_t lang = LANG_ZH;
+    uint32_t expected_rev = 0;
+    if (!LibParseKind(ctx, req["kind"], true, has_kind, kind) ||
+        !LibParseLang(ctx, req["lang"], true, true, has_lang, lang) ||
+        !LibParseExpectedRevision(ctx, req["expected_revision"], false, has_rev, expected_rev))
+        return;
+
+    uint32_t offset = 0;
+    const JsonVariantConst offset_val = req["offset"];
+    if (!offset_val.isUnbound() && !offset_val.isNull())
+    {
+        if (!offset_val.is<int64_t>())
+        {
+            ctx.error("ARG_FORMAT", "offset");
+            return;
+        }
+        const int64_t raw = offset_val.as<int64_t>();
+        if (raw < 0 || raw > static_cast<int64_t>(UINT32_MAX))
+        {
+            ctx.error("ARG_RANGE", "offset");
+            return;
+        }
+        offset = static_cast<uint32_t>(raw);
+    }
+
+    uint32_t limit = 20;
+    const JsonVariantConst limit_val = req["limit"];
+    if (!limit_val.isUnbound() && !limit_val.isNull())
+    {
+        if (!limit_val.is<int64_t>())
+        {
+            ctx.error("ARG_FORMAT", "limit");
+            return;
+        }
+        const int64_t raw = limit_val.as<int64_t>();
+        if (raw < 1 || raw > 50)
+        {
+            ctx.error("ARG_RANGE", "limit");
+            return;
+        }
+        limit = static_cast<uint32_t>(raw);
+    }
+
+    LibMetaSnapshot meta;
+    if (!LibEnsureReady(ctx, kind, lang, meta))
+        return;
+    if (has_rev && expected_rev != meta.revision)
+    {
+        ctx.error("REVISION_CONFLICT");
+        return;
+    }
+
+    const size_t total = meta.count;
+    const size_t start = offset < total ? static_cast<size_t>(offset) : total;
+    const size_t end = (total - start > limit) ? (start + limit) : total;
+    uint32_t returned = 0;
+    for (size_t i = start; i < end; ++i)
+    {
+        const PrescriptContent *item = LibItemAt(kind, lang, i);
+        if (!item)
+            break;
+        JsonDocument row(SysPsramJsonAllocator::Instance());
+        SysPrescript::Encode(*item, row.to<JsonObject>());
+        if (row.overflowed())
+        {
+            ctx.error("OUT_OF_MEMORY");
+            return;
+        }
+        if (!ctx.data(row))
+            return;
+        ++returned;
+    }
+
+    JsonDocument summary(SysPsramJsonAllocator::Instance());
+    summary["meta"] = true;
+    summary["kind"] = LibKindName(kind);
+    summary["lang"] = TerminalLang::Code(lang);
+    summary["library_id"] = meta.library_id.string();
+    summary["revision"] = meta.revision;
+    summary["offset"] = offset;
+    summary["returned"] = returned;
+    summary["total"] = static_cast<uint32_t>(total);
+    summary["has_more"] = (start + returned) < total;
+    if (summary.overflowed())
+    {
+        ctx.error("OUT_OF_MEMORY");
+        return;
+    }
+    if (!ctx.data(summary))
+        return;
+    ctx.ok("END", String(static_cast<unsigned long>(returned)));
+}
+
+// LIB.GET：按内容 UUID 查询单条规范化内容。
+static void Cmd_LibGet(SysCmdCtx &ctx, const SysCmdArgs &args)
+{
+    JsonDocument req(SysPsramJsonAllocator::Instance());
+    if (!LibParsePayload(ctx, args, req))
+        return;
+
+    bool has_kind = false, has_lang = false;
+    LibKind kind = LibKind::Ordinary;
+    SystemLang_t lang = LANG_ZH;
+    PrescriptId id;
+    if (!LibParseKind(ctx, req["kind"], true, has_kind, kind) ||
+        !LibParseLang(ctx, req["lang"], true, true, has_lang, lang) ||
+        !LibParseUuid(ctx, req["id"], id))
+        return;
+
+    LibMetaSnapshot meta;
+    if (!LibEnsureReady(ctx, kind, lang, meta))
+        return;
+
+    const PrescriptContent *item = LibFindItem(kind, lang, id);
+    if (!item)
+    {
+        ctx.error("NOT_FOUND");
+        return;
+    }
+    JsonDocument reply(SysPsramJsonAllocator::Instance());
+    SysPrescript::Encode(*item, reply.to<JsonObject>());
+    if (reply.overflowed())
+    {
+        ctx.error("OUT_OF_MEMORY");
+        return;
+    }
+    if (!ctx.data(reply))
+        return;
+    ctx.ok("DONE");
+}
+
+// LIB.ADD：向指定库新增一条内容（支持客户端指定 UUID 或由设备生成 UUIDv4）。
+static void Cmd_LibAdd(SysCmdCtx &ctx, const SysCmdArgs &args)
+{
+    JsonDocument req(SysPsramJsonAllocator::Instance());
+    if (!LibParsePayload(ctx, args, req))
+        return;
+
+    bool has_kind = false, has_lang = false, has_rev = false;
+    LibKind kind = LibKind::Ordinary;
+    SystemLang_t lang = LANG_ZH;
+    uint32_t expected_rev = 0;
+    if (!LibParseKind(ctx, req["kind"], true, has_kind, kind) ||
+        !LibParseLang(ctx, req["lang"], true, true, has_lang, lang) ||
+        !LibParseExpectedRevision(ctx, req["expected_revision"], false, has_rev, expected_rev))
+        return;
+
+    const JsonVariantConst item_val = req["item"];
+    if (item_val.isUnbound() || item_val.isNull())
+    {
+        ctx.error("ARG_MISSING", "item");
+        return;
+    }
+    if (!item_val.is<JsonObjectConst>())
+    {
+        ctx.error("ARG_FORMAT", "item");
+        return;
+    }
+
+    LibMetaSnapshot meta;
+    if (!LibEnsureReady(ctx, kind, lang, meta))
+        return;
+
+    PrescriptContent parsed;
+    const auto decode_res = SysPrescript::DecodeNewContent(item_val.as<JsonObjectConst>(), true, parsed);
+    if (!decode_res.ok())
+    {
+        ctx.ack(decode_res);
+        return;
+    }
+
+    PrescriptContent saved;
+    SysOpResult res = SysOpResult::Error("UNSUPPORTED_KIND");
+    switch (kind)
+    {
+    case LibKind::Ordinary:
+        res = SysOrdinaryPrescripts::AddContent(lang, parsed, has_rev, expected_rev, &saved);
+        break;
+    case LibKind::Special:
+        res = sysSpecials.addContent(lang, parsed, has_rev, expected_rev, &saved);
+        break;
+    case LibKind::Oracle:
+        res = sysOracle.addContent(lang, parsed, has_rev, expected_rev, &saved);
+        break;
+    }
+    if (!res.ok())
+    {
+        ctx.ack(res);
+        return;
+    }
+
+    const LibMetaSnapshot after = LibReadMeta(kind, lang);
+    JsonDocument reply(SysPsramJsonAllocator::Instance());
+    reply["kind"] = LibKindName(kind);
+    reply["lang"] = TerminalLang::Code(lang);
+    reply["library_id"] = after.library_id.string();
+    reply["revision"] = after.revision;
+    SysPrescript::Encode(saved, reply["item"].to<JsonObject>());
+    if (reply.overflowed())
+    {
+        ctx.error("OUT_OF_MEMORY");
+        return;
+    }
+    EmitLibChanged(LibKindName(kind), lang, after.library_id, after.revision, "add", &saved.id);
+    if (!ctx.data(reply))
+        return;
+    ctx.ack(res);
+}
+
+// LIB.UPDATE：按 PATCH 语义局部更新指定内容，返回规范化后的新记录与新版本号。
+static void Cmd_LibUpdate(SysCmdCtx &ctx, const SysCmdArgs &args)
+{
+    JsonDocument req(SysPsramJsonAllocator::Instance());
+    if (!LibParsePayload(ctx, args, req))
+        return;
+
+    bool has_kind = false, has_lang = false, has_rev = false;
+    LibKind kind = LibKind::Ordinary;
+    SystemLang_t lang = LANG_ZH;
+    uint32_t expected_rev = 0;
+    PrescriptId id;
+    if (!LibParseKind(ctx, req["kind"], true, has_kind, kind) ||
+        !LibParseLang(ctx, req["lang"], true, true, has_lang, lang) ||
+        !LibParseUuid(ctx, req["id"], id) ||
+        !LibParseExpectedRevision(ctx, req["expected_revision"], false, has_rev, expected_rev))
+        return;
+
+    const JsonVariantConst patch_val = req["patch"];
+    if (patch_val.isUnbound() || patch_val.isNull())
+    {
+        ctx.error("ARG_MISSING", "patch");
+        return;
+    }
+    if (!patch_val.is<JsonObjectConst>())
+    {
+        ctx.error("ARG_FORMAT", "patch");
+        return;
+    }
+
+    LibMetaSnapshot meta;
+    if (!LibEnsureReady(ctx, kind, lang, meta))
+        return;
+    if (has_rev && expected_rev != meta.revision)
+    {
+        ctx.error("REVISION_CONFLICT");
+        return;
+    }
+
+    const PrescriptContent *existing = LibFindItem(kind, lang, id);
+    if (!existing)
+    {
+        ctx.error("NOT_FOUND");
+        return;
+    }
+
+    PrescriptContent updated;
+    const auto patch_res = SysPrescript::ApplyPatch(*existing, patch_val.as<JsonObjectConst>(), updated);
+    if (!patch_res.ok())
+    {
+        ctx.ack(patch_res);
+        return;
+    }
+
+    SysOpResult res = SysOpResult::Error("UNSUPPORTED_KIND");
+    switch (kind)
+    {
+    case LibKind::Ordinary:
+        res = SysOrdinaryPrescripts::UpdateContent(lang, updated, has_rev, expected_rev);
+        break;
+    case LibKind::Special:
+        res = sysSpecials.updateContent(lang, updated, has_rev, expected_rev);
+        break;
+    case LibKind::Oracle:
+        res = sysOracle.updateContent(lang, updated, has_rev, expected_rev);
+        break;
+    }
+    if (!res.ok())
+    {
+        ctx.ack(res);
+        return;
+    }
+
+    const LibMetaSnapshot after = LibReadMeta(kind, lang);
+    const PrescriptContent *stored = LibFindItem(kind, lang, id);
+    JsonDocument reply(SysPsramJsonAllocator::Instance());
+    reply["kind"] = LibKindName(kind);
+    reply["lang"] = TerminalLang::Code(lang);
+    reply["library_id"] = after.library_id.string();
+    reply["revision"] = after.revision;
+    if (stored)
+        SysPrescript::Encode(*stored, reply["item"].to<JsonObject>());
+    if (reply.overflowed())
+    {
+        ctx.error("OUT_OF_MEMORY");
+        return;
+    }
+    EmitLibChanged(LibKindName(kind), lang, after.library_id, after.revision, "update", &id);
+    if (!ctx.data(reply))
+        return;
+    ctx.ack(res);
+}
+
+// LIB.DELETE：按 UUID 删除指定内容；特殊库/纺织机若仍被规则引用则返回 CONTENT_IN_USE。
+static void Cmd_LibDelete(SysCmdCtx &ctx, const SysCmdArgs &args)
+{
+    JsonDocument req(SysPsramJsonAllocator::Instance());
+    if (!LibParsePayload(ctx, args, req))
+        return;
+
+    bool has_kind = false, has_lang = false, has_rev = false;
+    LibKind kind = LibKind::Ordinary;
+    SystemLang_t lang = LANG_ZH;
+    uint32_t expected_rev = 0;
+    PrescriptId id;
+    if (!LibParseKind(ctx, req["kind"], true, has_kind, kind) ||
+        !LibParseLang(ctx, req["lang"], true, true, has_lang, lang) ||
+        !LibParseUuid(ctx, req["id"], id) ||
+        !LibParseExpectedRevision(ctx, req["expected_revision"], false, has_rev, expected_rev))
+        return;
+
+    LibMetaSnapshot meta;
+    if (!LibEnsureReady(ctx, kind, lang, meta))
+        return;
+
+    SysOpResult res = SysOpResult::Error("UNSUPPORTED_KIND");
+    switch (kind)
+    {
+    case LibKind::Ordinary:
+        res = SysOrdinaryPrescripts::DeleteContent(lang, id, has_rev, expected_rev);
+        break;
+    case LibKind::Special:
+        res = sysSpecials.deleteContent(lang, id, has_rev, expected_rev);
+        break;
+    case LibKind::Oracle:
+        res = sysOracle.deleteContent(lang, id, has_rev, expected_rev);
+        break;
+    }
+    if (!res.ok())
+    {
+        ctx.ack(res);
+        return;
+    }
+
+    const LibMetaSnapshot after = LibReadMeta(kind, lang);
+    JsonDocument reply(SysPsramJsonAllocator::Instance());
+    reply["kind"] = LibKindName(kind);
+    reply["lang"] = TerminalLang::Code(lang);
+    reply["library_id"] = after.library_id.string();
+    reply["revision"] = after.revision;
+    reply["id"] = id.string();
+    if (reply.overflowed())
+    {
+        ctx.error("OUT_OF_MEMORY");
+        return;
+    }
+    EmitLibChanged(LibKindName(kind), lang, after.library_id, after.revision, "delete", &id);
+    if (!ctx.data(reply))
+        return;
+    ctx.ack(res);
+}
+
+// LIB.EXPORT：导出完整 schema 2 独立库 JSON（不含设备链条进度），经框架分块发送。
+static void Cmd_LibExport(SysCmdCtx &ctx, const SysCmdArgs &args)
+{
+    JsonDocument req(SysPsramJsonAllocator::Instance());
+    if (!LibParsePayload(ctx, args, req))
+        return;
+
+    bool has_kind = false, has_lang = false;
+    LibKind kind = LibKind::Ordinary;
+    SystemLang_t lang = LANG_ZH;
+    if (!LibParseKind(ctx, req["kind"], true, has_kind, kind) ||
+        !LibParseLang(ctx, req["lang"], true, true, has_lang, lang))
+        return;
+
+    LibMetaSnapshot meta;
+    if (!LibEnsureReady(ctx, kind, lang, meta))
+        return;
+
+    JsonDocument exported(SysPsramJsonAllocator::Instance());
+    SysOpResult res = SysOpResult::Error("UNSUPPORTED_KIND");
+    switch (kind)
+    {
+    case LibKind::Ordinary:
+        res = SysOrdinaryPrescripts::ExportLibrary(lang, exported);
+        break;
+    case LibKind::Special:
+        res = sysSpecials.exportLibrary(lang, exported);
+        break;
+    case LibKind::Oracle:
+        res = sysOracle.exportLibrary(lang, exported);
+        break;
+    }
+    if (!res.ok())
+    {
+        ctx.ack(res);
+        return;
+    }
+
+    const size_t bytes_len = measureJson(exported);
+    if (bytes_len > PrescriptConst::XFER_MAX_EXPORT_BYTES)
+    {
+        ctx.error("TOO_LARGE");
+        return;
+    }
+    uint8_t *buffer = nullptr;
+    if (bytes_len > 0)
+    {
+        buffer = static_cast<uint8_t *>(SysPsramJsonAllocator::Instance()->allocate(bytes_len + 1));
+        if (!buffer)
+        {
+            ctx.error("OUT_OF_MEMORY");
+            return;
+        }
+        const size_t written = serializeJson(exported, reinterpret_cast<char *>(buffer), bytes_len + 1);
+        if (written != bytes_len)
+        {
+            SysPsramJsonAllocator::Instance()->deallocate(buffer);
+            ctx.error("OUT_OF_MEMORY");
+            return;
+        }
+    }
+
+    JsonDocument chunk_meta(SysPsramJsonAllocator::Instance());
+    chunk_meta["kind"] = LibKindName(kind);
+    chunk_meta["lang"] = TerminalLang::Code(lang);
+    chunk_meta["library_id"] = meta.library_id.string();
+    chunk_meta["revision"] = meta.revision;
+    chunk_meta["schema_version"] = 2;
+    (void)ctx.sendChunkedBytes(buffer, bytes_len, chunk_meta);
+    if (buffer)
+        SysPsramJsonAllocator::Instance()->deallocate(buffer);
+}
+
+// LIB.IMPORT：经 XFER 分块上传或直发接收完整 schema 2 文档并执行乐观锁整库替换。
+static void Cmd_LibImport(SysCmdCtx &ctx, const SysCmdArgs &args)
+{
+    JsonDocument req(SysPsramJsonAllocator::Instance());
+    if (!LibParsePayload(ctx, args, req))
+        return;
+
+    bool has_kind = false, has_lang = false, has_rev = false;
+    LibKind kind = LibKind::Ordinary;
+    SystemLang_t lang = LANG_ZH;
+    uint32_t expected_rev = 0;
+    if (!LibParseKind(ctx, req["kind"], true, has_kind, kind) ||
+        !LibParseLang(ctx, req["lang"], true, true, has_lang, lang) ||
+        !LibParseExpectedRevision(ctx, req["expected_revision"], true, has_rev, expected_rev))
+        return;
+
+    const JsonVariantConst doc_val = req["document"];
+    if (doc_val.isUnbound() || doc_val.isNull())
+    {
+        ctx.error("ARG_MISSING", "document");
+        return;
+    }
+    if (!doc_val.is<JsonObjectConst>())
+    {
+        ctx.error("ARG_FORMAT", "document");
+        return;
+    }
+
+    LibMetaSnapshot meta;
+    if (!LibEnsureReady(ctx, kind, lang, meta))
+        return;
+
+    JsonDocument document(SysPsramJsonAllocator::Instance());
+    if (!document.set(doc_val) || document.overflowed())
+    {
+        ctx.error("OUT_OF_MEMORY");
+        return;
+    }
+
+    SysOpResult res = SysOpResult::Error("UNSUPPORTED_KIND");
+    switch (kind)
+    {
+    case LibKind::Ordinary:
+        res = SysOrdinaryPrescripts::ReplaceLibrary(lang, document, expected_rev);
+        break;
+    case LibKind::Special:
+        res = sysSpecials.replaceLibrary(lang, document, expected_rev);
+        break;
+    case LibKind::Oracle:
+        res = sysOracle.replaceLibrary(lang, document, expected_rev);
+        break;
+    }
+    if (!res.ok())
+    {
+        ctx.ack(res);
+        return;
+    }
+
+    const LibMetaSnapshot after = LibReadMeta(kind, lang);
+    JsonDocument reply(SysPsramJsonAllocator::Instance());
+    reply["kind"] = LibKindName(kind);
+    reply["lang"] = TerminalLang::Code(lang);
+    reply["library_id"] = after.library_id.string();
+    reply["revision"] = after.revision;
+    reply["count"] = static_cast<uint32_t>(after.count);
+    if (reply.overflowed())
+    {
+        ctx.error("OUT_OF_MEMORY");
+        return;
+    }
+    EmitLibChanged(LibKindName(kind), lang, after.library_id, after.revision, "import", nullptr);
+    if (!ctx.data(reply))
+        return;
+    ctx.ack(res);
+}
+
+static const SysCmdSpec kLibCmds[] = {
+    {"INFO", nullptr, 0, CMD_JSON_PAYLOAD | CMD_JSON_OPTIONAL, Cmd_LibInfo, nullptr},
+    {"LIST", nullptr, 0, CMD_JSON_PAYLOAD, Cmd_LibList, nullptr},
+    {"GET", nullptr, 0, CMD_JSON_PAYLOAD, Cmd_LibGet, nullptr},
+    {"ADD", nullptr, 0, CMD_JSON_PAYLOAD | CMD_ALLOW_XFER, Cmd_LibAdd, nullptr},
+    {"UPDATE", nullptr, 0, CMD_JSON_PAYLOAD | CMD_ALLOW_XFER, Cmd_LibUpdate, nullptr},
+    {"DELETE", nullptr, 0, CMD_JSON_PAYLOAD, Cmd_LibDelete, nullptr},
+    {"EXPORT", nullptr, 0, CMD_JSON_PAYLOAD, Cmd_LibExport, nullptr},
+    {"IMPORT", nullptr, 0, CMD_JSON_PAYLOAD | CMD_ALLOW_XFER, Cmd_LibImport, nullptr},
+};
+
+static const SysCmdGroup kLibGroup = {"LIB", 1, SRC_BLE | SRC_SERIAL, kLibCmds, SYS_COUNT_OF(kLibCmds)};
 
 static void Prescript_RegisterCommands()
 {
-    SysCommand_RegisterGroup(&kPreGroup);
+    SysCommand_RegisterGroup(&kLibGroup);
 }
 
 // ===== 【蓝牙命令区结束】 =====

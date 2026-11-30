@@ -3,6 +3,7 @@
 【调用关系】普通、特殊、纺织机分别拥有自己的PrescriptLibrary；所有调用都在主循环串行执行。
 */
 #include "sys/resources/sys_prescript.h"
+#include "sys/sys_constants.h"
 #include "sys/sys_psram_json.h"
 #include "sys/sys_protocol.h"
 #include <LittleFS.h>
@@ -50,6 +51,45 @@ namespace {
         default: return "";
         }
     }
+
+    bool ParseAudioName(const char *name, AudioAssetId &out) {
+        if (!name || !*name) return false;
+        if (!strcmp(name, "default")) { out = AudioAssetId::Invalid; return true; }
+        for (auto id : {AudioAssetId::CoinHeads, AudioAssetId::CoinTails, AudioAssetId::Ahab,
+                        AudioAssetId::Procedure, AudioAssetId::Final}) {
+            if (!strcmp(name, AudioName(id))) { out = id; return true; }
+        }
+        return false;
+    }
+
+    bool ValidateTitle(const char *title) {
+        if (!title) return true;
+        size_t length = 0;
+        for (const char *p = title; *p; ++p, ++length) {
+            if (static_cast<uint8_t>(*p) < 0x20 || *p == 0x7F) return false;
+            if (length >= PrescriptConst::PUSH_TITLE_MAX_BYTES) return false;
+        }
+        return true;
+    }
+
+    bool IsAsciiSpace(char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    }
+
+    // 正文去首尾空白后必须非空且不超过 PRESCRIPT_TEXT_MAX_BYTES，同时保留内部换行。
+    SysOpResult AssignTrimmedText(const char *raw, SysPsramString &target) {
+        if (!raw) return SysOpResult::Error("EMPTY_TEXT");
+        size_t begin = 0;
+        size_t end = strlen(raw);
+        while (begin < end && IsAsciiSpace(raw[begin])) ++begin;
+        while (end > begin && IsAsciiSpace(raw[end - 1])) --end;
+        const size_t length = end - begin;
+        if (length == 0) return SysOpResult::Error("EMPTY_TEXT");
+        if (length > PrescriptConst::PRESCRIPT_TEXT_MAX_BYTES)
+            return SysOpResult::Error("INVALID_CONTENT", "text_too_long");
+        if (!target.assign(raw + begin, length)) return SysOpResult::Error("OUT_OF_MEMORY");
+        return SysOpResult::Ok("OK");
+    }
 }
 namespace SysPrescript {
     bool ReadJson(fs::FS &fs, const char *path, JsonDocument &out) {
@@ -89,11 +129,11 @@ namespace SysPrescript {
     }
     SysOpResult Prepare(const PrescriptContentView &content, SystemLang_t lang, PrescriptContent &out) {
         if (!content.text) return SysOpResult::Error("EMPTY_TEXT");
+        if (strlen(content.text) > PrescriptConst::PRESCRIPT_TEXT_MAX_BYTES)
+            return SysOpResult::Error("INVALID_CONTENT", "text_too_long");
         if (content.flags & ~(PRESCRIPT_APPLY_TARGET | PRESCRIPT_ALERT)) return SysOpResult::Error("INVALID_FLAGS");
         if (content.audio != AudioAssetId::Invalid && !*AudioName(content.audio)) return SysOpResult::Error("INVALID_AUDIO");
-        if (content.title)
-            for (const char *p = content.title; *p; ++p)
-                if (uint8_t(*p) < 32 || *p == 127) return SysOpResult::Error("INVALID_TITLE");
+        if (!ValidateTitle(content.title)) return SysOpResult::Error("INVALID_TITLE");
         const char *title = content.title ? content.title : lang == LANG_ZH ? "【 接收指令 】" : "[ RECEIVE PRESCRIPT ]";
         // 直接复制到最终快照，避免先构造临时拥有文字的内容、再复制一次；失败不碰out。
         PrescriptContent copy;
@@ -102,17 +142,161 @@ namespace SysPrescript {
         if (!copy.text.assign(content.text) || !copy.title.assign(title)) return SysOpResult::Error("OUT_OF_MEMORY");
         out = std::move(copy); return SysOpResult::Ok("PREPARED");
     }
+    SysOpResult DecodeNewContent(JsonObjectConst obj, bool allow_missing_id, PrescriptContent &out) {
+        PrescriptContent item;
+        const JsonVariantConst id_val = obj["id"];
+        if (id_val.isUnbound() || id_val.isNull()) {
+            if (!allow_missing_id) return SysOpResult::Error("INVALID_CONTENT", "id");
+        } else {
+            if (!id_val.is<const char *>() || !item.id.parse(id_val.as<const char *>()))
+                return SysOpResult::Error("INVALID_CONTENT", "id");
+        }
+
+        const JsonVariantConst text_val = obj["text"];
+        if (!text_val.is<const char *>()) return SysOpResult::Error("EMPTY_TEXT");
+        const auto text_res = AssignTrimmedText(text_val.as<const char *>(), item.text);
+        if (!text_res.ok()) return text_res;
+
+        const JsonVariantConst title_val = obj["title"];
+        if (!title_val.isUnbound() && !title_val.isNull()) {
+            if (!title_val.is<const char *>()) return SysOpResult::Error("INVALID_TITLE");
+            const char *title = title_val.as<const char *>();
+            if (!ValidateTitle(title)) return SysOpResult::Error("INVALID_TITLE");
+            if (!item.title.assign(title)) return SysOpResult::Error("OUT_OF_MEMORY");
+            item.flags |= PRESCRIPT_HAS_TITLE;
+        }
+
+        const JsonVariantConst color_val = obj["color"];
+        if (!color_val.isUnbound() && !color_val.isNull()) {
+            if (!color_val.is<const char *>() || !SysProtocol_ParseColor(color_val.as<const char *>(), item.color))
+                return SysOpResult::Error("INVALID_CONTENT", "color");
+            item.flags |= PRESCRIPT_HAS_COLOR;
+        }
+
+        const JsonVariantConst apply_val = obj["apply_target"];
+        if (!apply_val.isUnbound() && !apply_val.isNull()) {
+            if (!apply_val.is<bool>()) return SysOpResult::Error("INVALID_FLAGS");
+            if (!apply_val.as<bool>()) item.flags &= ~PRESCRIPT_APPLY_TARGET;
+        }
+
+        const JsonVariantConst alert_val = obj["alert"];
+        if (!alert_val.isUnbound() && !alert_val.isNull()) {
+            if (!alert_val.is<bool>()) return SysOpResult::Error("INVALID_FLAGS");
+            if (alert_val.as<bool>()) item.flags |= PRESCRIPT_ALERT;
+        }
+
+        const JsonVariantConst audio_val = obj["audio"];
+        if (!audio_val.isUnbound() && !audio_val.isNull()) {
+            if (!audio_val.is<const char *>() || !ParseAudioName(audio_val.as<const char *>(), item.audio))
+                return SysOpResult::Error("INVALID_AUDIO");
+        }
+
+        out = std::move(item);
+        return SysOpResult::Ok("OK");
+    }
+    SysOpResult ApplyPatch(const PrescriptContent &base, JsonObjectConst patch, PrescriptContent &out) {
+        PrescriptContent next;
+        next.id = base.id;
+        next.color = base.color;
+        next.audio = base.audio;
+        next.flags = base.flags;
+        if (!next.text.assign(base.text.c_str()) ||
+            ((base.flags & PRESCRIPT_HAS_TITLE) && !next.title.assign(base.title.c_str())))
+            return SysOpResult::Error("OUT_OF_MEMORY");
+
+        const JsonVariantConst id_val = patch["id"];
+        if (!id_val.isUnbound() && !id_val.isNull()) {
+            PrescriptId parsed;
+            if (!id_val.is<const char *>() || !parsed.parse(id_val.as<const char *>()) || parsed != base.id)
+                return SysOpResult::Error("INVALID_CONTENT", "id");
+        }
+
+        const JsonVariantConst text_val = patch["text"];
+        if (!text_val.isUnbound()) {
+            if (text_val.isNull() || !text_val.is<const char *>()) return SysOpResult::Error("EMPTY_TEXT");
+            const auto text_res = AssignTrimmedText(text_val.as<const char *>(), next.text);
+            if (!text_res.ok()) return text_res;
+        }
+
+        const JsonVariantConst title_val = patch["title"];
+        if (!title_val.isUnbound()) {
+            if (title_val.isNull()) {
+                next.title.clear();
+                next.flags &= ~PRESCRIPT_HAS_TITLE;
+            } else {
+                if (!title_val.is<const char *>()) return SysOpResult::Error("INVALID_TITLE");
+                const char *title = title_val.as<const char *>();
+                if (!ValidateTitle(title)) return SysOpResult::Error("INVALID_TITLE");
+                if (!next.title.assign(title)) return SysOpResult::Error("OUT_OF_MEMORY");
+                next.flags |= PRESCRIPT_HAS_TITLE;
+            }
+        }
+
+        const JsonVariantConst color_val = patch["color"];
+        if (!color_val.isUnbound()) {
+            if (color_val.isNull()) {
+                next.color = 0x07FF;
+                next.flags &= ~PRESCRIPT_HAS_COLOR;
+            } else {
+                if (!color_val.is<const char *>() || !SysProtocol_ParseColor(color_val.as<const char *>(), next.color))
+                    return SysOpResult::Error("INVALID_CONTENT", "color");
+                next.flags |= PRESCRIPT_HAS_COLOR;
+            }
+        }
+
+        const JsonVariantConst audio_val = patch["audio"];
+        if (!audio_val.isUnbound()) {
+            if (audio_val.isNull()) {
+                next.audio = AudioAssetId::Invalid;
+            } else if (!audio_val.is<const char *>() || !ParseAudioName(audio_val.as<const char *>(), next.audio)) {
+                return SysOpResult::Error("INVALID_AUDIO");
+            }
+        }
+
+        const JsonVariantConst apply_val = patch["apply_target"];
+        if (!apply_val.isUnbound()) {
+            if (apply_val.isNull()) {
+                next.flags |= PRESCRIPT_APPLY_TARGET;
+            } else if (!apply_val.is<bool>()) {
+                return SysOpResult::Error("INVALID_FLAGS");
+            } else if (apply_val.as<bool>()) {
+                next.flags |= PRESCRIPT_APPLY_TARGET;
+            } else {
+                next.flags &= ~PRESCRIPT_APPLY_TARGET;
+            }
+        }
+
+        const JsonVariantConst alert_val = patch["alert"];
+        if (!alert_val.isUnbound()) {
+            if (alert_val.isNull()) {
+                next.flags &= ~PRESCRIPT_ALERT;
+            } else if (!alert_val.is<bool>()) {
+                return SysOpResult::Error("INVALID_FLAGS");
+            } else if (alert_val.as<bool>()) {
+                next.flags |= PRESCRIPT_ALERT;
+            } else {
+                next.flags &= ~PRESCRIPT_ALERT;
+            }
+        }
+
+        out = std::move(next);
+        return SysOpResult::Ok("OK");
+    }
     bool Decode(JsonObjectConst obj, PrescriptContent &out) {
         PrescriptContent item;
-        if (!item.id.parse(obj["id"] | "") || !obj["text"].is<const char *>() || !strlen(obj["text"]) ||
-            !item.text.assign(obj["text"].as<const char *>())) return false;
+        if (!item.id.parse(obj["id"] | "") || !obj["text"].is<const char *>()) return false;
+        const char *text = obj["text"].as<const char *>();
+        const size_t text_len = strlen(text);
+        if (text_len == 0 || text_len > PrescriptConst::PRESCRIPT_TEXT_MAX_BYTES || !item.text.assign(text, text_len))
+            return false;
         if (!obj["title"].isNull()) {
-            if (!obj["title"].is<const char *>() || !item.title.assign(obj["title"].as<const char *>())) return false;
-            for (const char *p = item.title.c_str(); *p; ++p) if (uint8_t(*p) < 32 || *p == 127) return false;
+            if (!obj["title"].is<const char *>()) return false;
+            const char *title = obj["title"].as<const char *>();
+            if (!ValidateTitle(title) || !item.title.assign(title)) return false;
             item.flags |= PRESCRIPT_HAS_TITLE;
         }
         if (!obj["color"].isNull()) {
-            if (!SysProtocol_ParseColor(obj["color"].as<const char *>(), item.color)) return false;
+            if (!obj["color"].is<const char *>() || !SysProtocol_ParseColor(obj["color"].as<const char *>(), item.color)) return false;
             item.flags |= PRESCRIPT_HAS_COLOR;
         }
         for (const char *flag : {"apply_target", "alert"}) if (!obj[flag].isNull() && !obj[flag].is<bool>()) return false;
@@ -120,12 +304,7 @@ namespace SysPrescript {
         if (obj["alert"] | false) item.flags |= PRESCRIPT_ALERT;
         const char *audio = obj["audio"] | "default";
         if (!obj["audio"].isNull() && !obj["audio"].is<const char *>()) return false;
-        if (strcmp(audio, "default")) {
-            bool found = false;
-            for (auto id : {AudioAssetId::CoinHeads, AudioAssetId::CoinTails, AudioAssetId::Ahab, AudioAssetId::Procedure, AudioAssetId::Final})
-                if (!strcmp(audio, AudioName(id))) { item.audio = id; found = true; break; }
-            if (!found) return false;
-        }
+        if (!ParseAudioName(audio, item.audio)) return false;
         out = std::move(item); return true;
     }
     void Encode(const PrescriptContent &item, JsonObject obj) {

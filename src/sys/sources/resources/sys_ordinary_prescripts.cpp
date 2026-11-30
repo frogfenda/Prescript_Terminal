@@ -73,6 +73,8 @@ void Load() {
         Serial.printf("[普通指令] %s库不可用，已保留原数据并停用写入。\n", TerminalLang::Code(lang));
 }
 bool Ready(SystemLang_t lang) { return TerminalLang::Accepts(lang) && Pool(lang).ready && HAL::FatStorage::IsMountedForEsp(); }
+PrescriptId LibraryId(SystemLang_t lang) { return Ready(lang) ? Pool(lang).data.id : PrescriptId{}; }
+uint32_t Revision(SystemLang_t lang) { return Ready(lang) ? Pool(lang).data.revision : 0; }
 const PrescriptContent *Find(SystemLang_t lang, const PrescriptId &id) {
     return Ready(lang) ? SysPrescript::Find(Pool(lang).data, id) : nullptr;
 }
@@ -86,38 +88,94 @@ bool Draw(SystemLang_t lang, PrescriptContent &out) {
     if (count) return SysPrescript::Prepare(*At(lang, random(count)), lang, out).ok();
     return SysPrescript::Prepare(lang == LANG_ZH ? "错误：中文指令库不可用或为空" : "ERR: EN DB UNAVAILABLE OR EMPTY", lang, out).ok();
 }
+SysOpResult ExportLibrary(SystemLang_t lang, JsonDocument &out) {
+    if (!Ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    out.clear();
+    SysPrescript::EncodeLibrary(Pool(lang).data, lang, "ordinary", out);
+    if (out.overflowed()) return SysOpResult::Error("OUT_OF_MEMORY");
+    return SysOpResult::Ok("OK");
+}
+SysOpResult AddContent(SystemLang_t lang, const PrescriptContent &item, bool check_revision,
+                       uint32_t expected_revision, PrescriptContent *out_saved) {
+    if (!Ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    auto &pool = Pool(lang);
+    if (check_revision && expected_revision != pool.data.revision) return SysOpResult::Error("REVISION_CONFLICT");
+    PrescriptContent staged;
+    JsonDocument check(SysPsramJsonAllocator::Instance());
+    PrescriptContent temp;
+    temp.id = item.id.empty() ? PrescriptId::generate() : item.id;
+    if (item.id.empty()) {
+        while (Find(lang, temp.id)) temp.id = PrescriptId::generate();
+    } else if (Find(lang, temp.id)) {
+        return SysOpResult::Error("ALREADY_EXISTS");
+    }
+    if (!temp.text.assign(item.text.c_str()) ||
+        ((item.flags & PRESCRIPT_HAS_TITLE) && !temp.title.assign(item.title.c_str())))
+        return SysOpResult::Error("OUT_OF_MEMORY");
+    temp.color = item.color; temp.audio = item.audio; temp.flags = item.flags;
+    SysPrescript::Encode(temp, check.to<JsonObject>());
+    if (check.overflowed()) return SysOpResult::Error("OUT_OF_MEMORY");
+    if (!SysPrescript::Decode(check.as<JsonObjectConst>(), staged)) return SysOpResult::Error("INVALID_CONTENT");
+    const PrescriptId saved_id = staged.id;
+    auto &items = pool.data.contents;
+    items.push_back(std::move(staged));
+    if (Save(lang)) {
+        if (out_saved) {
+            const auto *stored = Find(lang, saved_id);
+            if (stored) {
+                JsonDocument copy(SysPsramJsonAllocator::Instance());
+                SysPrescript::Encode(*stored, copy.to<JsonObject>());
+                (void)SysPrescript::Decode(copy.as<JsonObjectConst>(), *out_saved);
+            }
+        }
+        return SysOpResult::Ok("ADDED", saved_id.string());
+    }
+    items.pop_back();
+    return SysOpResult::Error("SAVE_FAILED");
+}
 SysOpResult Add(SystemLang_t lang, const String &text) {
     if (!Ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
     if (text.isEmpty()) return SysOpResult::Error("EMPTY_TEXT");
     PrescriptContent item;
-    do { item.id = PrescriptId::generate(); } while (Find(lang, item.id));
     if (!item.text.assign(text.c_str())) return SysOpResult::Error("OUT_OF_MEMORY");
-    auto &items = Pool(lang).data.contents; items.push_back(std::move(item));
-    if (Save(lang)) return SysOpResult::Ok("ADDED");
-    items.pop_back(); return SysOpResult::Error("SAVE_FAILED");
+    return AddContent(lang, item, false, 0, nullptr);
 }
-SysOpResult Update(SystemLang_t lang, const PrescriptContent &content) {
+SysOpResult UpdateContent(SystemLang_t lang, const PrescriptContent &content, bool check_revision,
+                          uint32_t expected_revision) {
     if (!Ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    auto &pool = Pool(lang);
+    if (check_revision && expected_revision != pool.data.revision) return SysOpResult::Error("REVISION_CONFLICT");
     JsonDocument check(SysPsramJsonAllocator::Instance()); SysPrescript::Encode(content, check.to<JsonObject>());
     PrescriptContent next;
-    if (check.overflowed() || !SysPrescript::Decode(check.as<JsonObjectConst>(), next)) return SysOpResult::Error("INVALID_CONTENT");
-    for (auto &item : Pool(lang).data.contents) if (item.id == content.id) {
+    if (check.overflowed()) return SysOpResult::Error("OUT_OF_MEMORY");
+    if (!SysPrescript::Decode(check.as<JsonObjectConst>(), next)) return SysOpResult::Error("INVALID_CONTENT");
+    const PrescriptId target_id = content.id;
+    for (auto &item : pool.data.contents) if (item.id == target_id) {
         PrescriptContent previous = std::move(item); item = std::move(next);
-        if (Save(lang)) return SysOpResult::Ok("UPDATED");
+        if (Save(lang)) return SysOpResult::Ok("UPDATED", target_id.string());
         item = std::move(previous); return SysOpResult::Error("SAVE_FAILED");
     }
     return SysOpResult::Error("NOT_FOUND");
 }
-SysOpResult Delete(SystemLang_t lang, const PrescriptId &requested) {
+SysOpResult Update(SystemLang_t lang, const PrescriptContent &content) {
+    return UpdateContent(lang, content, false, 0);
+}
+SysOpResult DeleteContent(SystemLang_t lang, const PrescriptId &requested, bool check_revision,
+                          uint32_t expected_revision) {
     const PrescriptId id = requested; // 防止调用者借用库内字段，erase后发生悬空引用。
     if (!Ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
-    auto &items = Pool(lang).data.contents;
+    auto &pool = Pool(lang);
+    if (check_revision && expected_revision != pool.data.revision) return SysOpResult::Error("REVISION_CONFLICT");
+    auto &items = pool.data.contents;
     for (size_t i = 0; i < items.size(); ++i) if (items[i].id == id) {
         PrescriptContent previous = std::move(items[i]); items.erase(items.begin() + i);
-        if (Save(lang)) return SysOpResult::Ok("DELETED");
+        if (Save(lang)) return SysOpResult::Ok("DELETED", id.string());
         items.insert(items.begin() + i, std::move(previous)); return SysOpResult::Error("SAVE_FAILED");
     }
     return SysOpResult::Error("NOT_FOUND");
+}
+SysOpResult Delete(SystemLang_t lang, const PrescriptId &requested) {
+    return DeleteContent(lang, requested, false, 0);
 }
 SysOpResult ReplaceLibrary(SystemLang_t lang, const JsonDocument &doc, uint32_t expected) {
     if (!Ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");

@@ -51,8 +51,11 @@ struct SysCmdArgSpec
 
 enum : uint16_t
 {
-    CMD_LANG_LOCKED = 1 << 0,  // 第 0 个参数是 ZH|EN 语言，受编译期语言锁限制
-    CMD_SYNC = 1 << 1,         // 本命令是组的列表流，参与 SYS.SYNC 全量同步
+    CMD_LANG_LOCKED = 1 << 0,    // 第 0 个参数是 ZH|EN 语言，受编译期语言锁限制
+    CMD_SYNC = 1 << 1,           // 本命令是组的列表流，参与 SYS.SYNC 全量同步
+    CMD_JSON_PAYLOAD = 1 << 2,   // 参数区是原始 UTF-8 JSON，跳过冒号/反斜杠反转义，直接通过 args.jsonPayload() 读取
+    CMD_ALLOW_XFER = 1 << 3,     // 允许通过 XFER 分段上传大 JSON 载荷后执行（须与 CMD_JSON_PAYLOAD 搭配）
+    CMD_JSON_OPTIONAL = 1 << 4,  // 与 CMD_JSON_PAYLOAD 搭配，允许省略 JSON 参数（如 LIB.INFO 无参查全部库）
 };
 
 enum : uint8_t
@@ -78,6 +81,10 @@ public:
     int32_t num(uint8_t i) const { return has(i) ? numbers_[i] : 0; }
     /** Choice 参数在 choices 中的序号；缺省时返回 -1。 */
     int choice(uint8_t i) const { return has(i) ? static_cast<int>(numbers_[i]) : -1; }
+    /** 仅 CMD_JSON_PAYLOAD 命令有效：原始 UTF-8 JSON 指针与字节数（未做旧行协议反转义），仅在调用期间有效。 */
+    bool hasJsonPayload() const { return json_payload_ != nullptr && json_length_ > 0; }
+    const char *jsonPayload() const { return json_payload_ ? json_payload_ : ""; }
+    size_t jsonLength() const { return json_length_; }
 
 private:
     friend struct SysCommandFramework;
@@ -87,6 +94,8 @@ private:
     int32_t numbers_[PrescriptConst::MAX_CMD_ARGS];
     uint16_t present_ = 0;
     uint8_t count_ = 0;
+    const char *json_payload_ = nullptr;
+    size_t json_length_ = 0;
 };
 
 /** 一次请求的回包上下文。每个请求最终恰好一条 ACK；处理函数没有调用 ack 时框架补发 OK:DONE。 */
@@ -100,11 +109,18 @@ public:
     void error(const char *code, const String &detail = String()) { ack(SysOpResult::Error(code, detail)); }
     /** 把 DAT 编码进本请求快照；拥塞由框架重试。超限/内存失败返回 false，最终 ACK 自动改为 ERR。 */
     bool data(const JsonDocument &document);
+    /**
+     * 把大段原始字节按 XFER_CHUNK_MAX_BYTES 切成 Base64 DAT 块写入当前回包快照：
+     * 先发带 meta/size/crc32/chunks 的元信息 DAT，再发逐块 {"seq","b64"}，最后自动发 ACK:OK:END:<chunks>。
+     * 超限或内存不足时自动丢弃半份快照并以 ERR 结束。
+     */
+    bool sendChunkedBytes(const uint8_t *bytes, size_t length, JsonDocument &meta);
     bool acked() const { return acked_; }
 
 private:
     friend struct SysCommandFramework;
     SysCmdSource source_ = SysCmdSource::Ble;
+    uint32_t session_ = 0;
     char id_[9] = {};
     char name_[28] = {};
     bool acked_ = false;
@@ -164,3 +180,6 @@ void SysCommand_NotifyChanged(const char *group);
  * 找不到返回 -1。只读访问组表，可在 NFC 任务中调用。
  */
 int SysCommand_FindLineStart(const char *text, size_t length);
+
+/** 【接口说明】计算标准 IEEE 802.3 CRC32，供大对象分段上传与导出校验共用。 */
+uint32_t SysCommand_Crc32(const uint8_t *data, size_t length);

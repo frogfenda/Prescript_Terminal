@@ -79,6 +79,19 @@ struct PrescriptLibrary {
 namespace SysPrescript {
     /** 校验并复制公共属性，失败保持out不变；空指针正文拒绝，临时空字符串正文兼容有效。 */
     SysOpResult Prepare(const PrescriptContentView &content, SystemLang_t lang, PrescriptContent &out);
+    /**
+     * 按第一阶段契约解析新增/推送内容对象：
+     * - allow_missing_id=true 时省略或 null 的 id 留空由库生成；
+     * - 正文去首尾空白后非空且 ≤ 1024 UTF-8 字节；标题单行且 ≤ 64 UTF-8 字节；
+     * - 失败返回稳定错误码（EMPTY_TEXT / INVALID_TITLE / INVALID_AUDIO / INVALID_FLAGS / INVALID_CONTENT / OUT_OF_MEMORY）。
+     */
+    SysOpResult DecodeNewContent(JsonObjectConst object, bool allow_missing_id, PrescriptContent &out);
+    /**
+     * 按第一阶段契约对已有内容执行局部更新（PATCH）：
+     * - 未出现的字段保持不变；显式 null 重置为默认值（text 不允许置 null）；
+     * - 失败保持 out 不变并返回稳定错误码。
+     */
+    SysOpResult ApplyPatch(const PrescriptContent &base, JsonObjectConst patch, PrescriptContent &out);
     bool Decode(JsonObjectConst object, PrescriptContent &out);
     void Encode(const PrescriptContent &content, JsonObject object);
     /** 借用仅在本库下一次编辑/重载前有效；跨库查询必须由调用方显式选择库。 */

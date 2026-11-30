@@ -25,6 +25,7 @@ struct State { PrescriptId chain, next; bool enabled = true, completed = false; 
 Rules s_rules;
 SysPsramVector<State> s_states;
 uint32_t s_revision = 0;
+bool s_loaded = false;
 bool s_ready = false;
 const char *StatePath(SystemLang_t lang) { return lang == LANG_ZH ? "/zh/prescript_state.json" : "/en/prescript_state.json"; }
 bool Matches(const PrescriptId &id, const SysPsramString &alias, const String &query) {
@@ -147,9 +148,47 @@ bool Snapshot(SystemLang_t lang,const PrescriptId &id,PrescriptContent &out) {
     const auto *content=SysPrescript::Find(s_rules.library,id);
     return content && SysPrescript::Prepare(*content,lang,out).ok();
 }
+bool EncodeRules(const Rules &rules, SystemLang_t lang, uint32_t revision, JsonDocument &out) {
+    out.clear();
+    SysPrescript::EncodeLibrary(rules.library, lang, "special", out);
+    out["revision"] = revision;
+    JsonArray pure = out["pure_specials"].to<JsonArray>();
+    for (const auto &p : rules.pure) {
+        JsonObject o = pure.add<JsonObject>();
+        o["id"] = p.id.string();
+        if (!p.alias.isEmpty()) o["legacy_id"] = p.alias.c_str();
+        o["content_id"] = p.content.string();
+        o["probability_bp"] = p.probability;
+    }
+    JsonArray chains = out["character_chains"].to<JsonArray>();
+    for (const auto &c : rules.chains) {
+        JsonObject o = chains.add<JsonObject>();
+        o["id"] = c.id.string();
+        if (!c.alias.isEmpty()) o["legacy_id"] = c.alias.c_str();
+        o["name"] = c.name.c_str();
+        o["base_bp"] = c.base;
+        o["increment_bp"] = c.increment;
+        o["max_bp"] = c.cap;
+        JsonArray steps = o["steps"].to<JsonArray>();
+        for (const auto &s : c.steps) {
+            JsonObject so = steps.add<JsonObject>();
+            so["id"] = s.id.string();
+            so["content_id"] = s.content.string();
+        }
+    }
+    return !out.overflowed();
+}
+bool SaveRules(SystemLang_t lang) {
+    if (!s_ready || !HAL::FatStorage::IsMountedForEsp() || s_rules.library.revision == UINT32_MAX) return false;
+    JsonDocument doc(SysPsramJsonAllocator::Instance());
+    if (!EncodeRules(s_rules, lang, s_rules.library.revision + 1, doc)) return false;
+    if (!SysPrescript::WriteJson(HAL::FatStorage::FileSystem(), TerminalLang::SpecialsPath(lang), doc)) return false;
+    ++s_rules.library.revision;
+    return true;
+}
 }
 void SysSpecials::begin(SystemLang_t lang) {
-    current_lang_=lang; s_ready=false; s_rules=Rules{}; s_states.clear();
+    current_lang_=lang; s_loaded=true; s_ready=false; s_rules=Rules{}; s_states.clear();
     JsonDocument doc(SysPsramJsonAllocator::Instance()); Rules parsed;
     if (!HAL::FatStorage::IsMountedForEsp() ||
         !SysPrescript::ReadJson(HAL::FatStorage::FileSystem(),TerminalLang::SpecialsPath(lang),doc)) {
@@ -207,6 +246,51 @@ bool SysSpecials::selectForced(const String &id,PrescriptContent &out,PrescriptS
     if (!SysPrescript::Prepare(content,current_lang_,out).ok()) return false;
     selection=selected; return true;
 }
+bool SysSpecials::isLoaded(SystemLang_t lang) const { return s_loaded && lang == current_lang_; }
+bool SysSpecials::ready(SystemLang_t lang) const { return isLoaded(lang) && s_ready && HAL::FatStorage::IsMountedForEsp(); }
+PrescriptId SysSpecials::libraryId() const { return s_ready ? s_rules.library.id : PrescriptId{}; }
+uint32_t SysSpecials::revision() const { return s_ready ? s_rules.library.revision : 0; }
+size_t SysSpecials::count() const { return (s_ready && HAL::FatStorage::IsMountedForEsp()) ? s_rules.library.contents.size() : 0; }
+const PrescriptContent *SysSpecials::at(size_t index) const {
+    return index < count() ? &s_rules.library.contents[index] : nullptr;
+}
+const PrescriptContent *SysSpecials::find(const PrescriptId &id) const {
+    return (s_ready && HAL::FatStorage::IsMountedForEsp()) ? SysPrescript::Find(s_rules.library, id) : nullptr;
+}
+bool SysSpecials::isContentInUse(const PrescriptId &id) const {
+    if (!s_ready) return false;
+    for (const auto &p : s_rules.pure) if (p.content == id) return true;
+    for (const auto &c : s_rules.chains)
+        for (const auto &s : c.steps)
+            if (s.content == id) return true;
+    return false;
+}
+SysSpecialSelectStatus SysSpecials::selectTarget(const String &id, bool force_restart, PrescriptContent &out, PrescriptSelection &selection) const {
+    PrescriptSelection selected; selected.lang = current_lang_; selected.revision = s_revision; selected.rules_revision = s_rules.library.revision;
+    if (!s_ready || !HAL::FatStorage::IsMountedForEsp()) return SysSpecialSelectStatus::NotFound;
+    for (const auto &pure : s_rules.pure) if (Matches(pure.id, pure.alias, id)) {
+        if (!Snapshot(current_lang_, pure.content, out)) return SysSpecialSelectStatus::OutOfMemory;
+        selection = selected;
+        return SysSpecialSelectStatus::Ok;
+    }
+    for (const auto &chain : s_rules.chains) if (Matches(chain.id, chain.alias, id)) {
+        const State *state = GetState(chain.id);
+        if (!state) return SysSpecialSelectStatus::NotFound;
+        size_t pos = 0;
+        if (!force_restart) {
+            if (state->completed) return SysSpecialSelectStatus::Completed;
+            pos = Position(chain, *state);
+            if (pos >= chain.steps.size()) return SysSpecialSelectStatus::Completed;
+        }
+        if (!Snapshot(current_lang_, chain.steps[pos].content, out)) return SysSpecialSelectStatus::OutOfMemory;
+        selected.chain = chain.id;
+        selected.expected = state->next;
+        selected.step = chain.steps[pos].id;
+        selection = selected;
+        return SysSpecialSelectStatus::Ok;
+    }
+    return SysSpecialSelectStatus::NotFound;
+}
 bool SysSpecials::commit(const PrescriptSelection &selection) {
     if (selection.chain.empty()) return true;
     if (!s_ready || selection.lang!=current_lang_ || selection.revision!=s_revision || selection.rules_revision!=s_rules.library.revision) return false;
@@ -262,10 +346,91 @@ bool SysSpecials::metaAt(uint16_t index,JsonDocument &out) const {
     char color[8]; snprintf(color,sizeof(color),"0x%04X",snapshot.color);
     out["color"]=color; out["title"]=snapshot.title.c_str(); return true;
 }
+SysOpResult SysSpecials::exportLibrary(SystemLang_t lang, JsonDocument &out) const {
+    if (!isLoaded(lang)) return SysOpResult::Error("LANG_NOT_LOADED");
+    if (!ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    if (!EncodeRules(s_rules, lang, s_rules.library.revision, out)) return SysOpResult::Error("OUT_OF_MEMORY");
+    return SysOpResult::Ok("OK");
+}
+SysOpResult SysSpecials::addContent(SystemLang_t lang, const PrescriptContent &item, bool check_revision,
+                                    uint32_t expected_revision, PrescriptContent *out_saved) {
+    if (!isLoaded(lang)) return SysOpResult::Error("LANG_NOT_LOADED");
+    if (!ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    if (check_revision && expected_revision != s_rules.library.revision) return SysOpResult::Error("REVISION_CONFLICT");
+    PrescriptContent temp;
+    temp.id = item.id.empty() ? PrescriptId::generate() : item.id;
+    if (item.id.empty()) {
+        while (SysPrescript::Find(s_rules.library, temp.id)) temp.id = PrescriptId::generate();
+    } else if (SysPrescript::Find(s_rules.library, temp.id)) {
+        return SysOpResult::Error("ALREADY_EXISTS");
+    }
+    if (!temp.text.assign(item.text.c_str()) ||
+        ((item.flags & PRESCRIPT_HAS_TITLE) && !temp.title.assign(item.title.c_str())))
+        return SysOpResult::Error("OUT_OF_MEMORY");
+    temp.color = item.color; temp.audio = item.audio; temp.flags = item.flags;
+    JsonDocument check(SysPsramJsonAllocator::Instance());
+    SysPrescript::Encode(temp, check.to<JsonObject>());
+    PrescriptContent staged;
+    if (check.overflowed()) return SysOpResult::Error("OUT_OF_MEMORY");
+    if (!SysPrescript::Decode(check.as<JsonObjectConst>(), staged)) return SysOpResult::Error("INVALID_CONTENT");
+    const PrescriptId saved_id = staged.id;
+    auto &items = s_rules.library.contents;
+    items.push_back(std::move(staged));
+    if (SaveRules(lang)) {
+        if (out_saved) {
+            const auto *stored = find(saved_id);
+            if (stored) {
+                JsonDocument copy(SysPsramJsonAllocator::Instance());
+                SysPrescript::Encode(*stored, copy.to<JsonObject>());
+                (void)SysPrescript::Decode(copy.as<JsonObjectConst>(), *out_saved);
+            }
+        }
+        return SysOpResult::Ok("ADDED", saved_id.string());
+    }
+    items.pop_back();
+    return SysOpResult::Error("SAVE_FAILED");
+}
+SysOpResult SysSpecials::updateContent(SystemLang_t lang, const PrescriptContent &content, bool check_revision,
+                                       uint32_t expected_revision) {
+    if (!isLoaded(lang)) return SysOpResult::Error("LANG_NOT_LOADED");
+    if (!ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    if (check_revision && expected_revision != s_rules.library.revision) return SysOpResult::Error("REVISION_CONFLICT");
+    JsonDocument check(SysPsramJsonAllocator::Instance());
+    SysPrescript::Encode(content, check.to<JsonObject>());
+    PrescriptContent next;
+    if (check.overflowed()) return SysOpResult::Error("OUT_OF_MEMORY");
+    if (!SysPrescript::Decode(check.as<JsonObjectConst>(), next)) return SysOpResult::Error("INVALID_CONTENT");
+    const PrescriptId target_id = content.id;
+    for (auto &item : s_rules.library.contents) if (item.id == target_id) {
+        PrescriptContent previous = std::move(item); item = std::move(next);
+        if (SaveRules(lang)) return SysOpResult::Ok("UPDATED", target_id.string());
+        item = std::move(previous); return SysOpResult::Error("SAVE_FAILED");
+    }
+    return SysOpResult::Error("NOT_FOUND");
+}
+SysOpResult SysSpecials::deleteContent(SystemLang_t lang, const PrescriptId &requested, bool check_revision,
+                                       uint32_t expected_revision) {
+    const PrescriptId id = requested;
+    if (!isLoaded(lang)) return SysOpResult::Error("LANG_NOT_LOADED");
+    if (!ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    if (check_revision && expected_revision != s_rules.library.revision) return SysOpResult::Error("REVISION_CONFLICT");
+    auto &items = s_rules.library.contents;
+    for (size_t i = 0; i < items.size(); ++i) if (items[i].id == id) {
+        if (isContentInUse(id)) return SysOpResult::Error("CONTENT_IN_USE");
+        PrescriptContent previous = std::move(items[i]); items.erase(items.begin() + i);
+        if (SaveRules(lang)) return SysOpResult::Ok("DELETED", id.string());
+        items.insert(items.begin() + i, std::move(previous)); return SysOpResult::Error("SAVE_FAILED");
+    }
+    return SysOpResult::Error("NOT_FOUND");
+}
 SysOpResult SysSpecials::replaceLibrary(const JsonDocument &doc,uint32_t expected) {
+    return replaceLibrary(current_lang_, doc, expected);
+}
+SysOpResult SysSpecials::replaceLibrary(SystemLang_t lang, const JsonDocument &doc, uint32_t expected) {
+    if (!isLoaded(lang)) return SysOpResult::Error("LANG_NOT_LOADED");
     if (!s_ready || !HAL::FatStorage::IsMountedForEsp()) return SysOpResult::Error("STORAGE_UNAVAILABLE");
     if (expected!=s_rules.library.revision || expected==UINT32_MAX || doc["revision"].as<uint32_t>()!=expected+1) return SysOpResult::Error("REVISION_CONFLICT");
-    Rules next; if (!Parse(doc,current_lang_,next)) return SysOpResult::Error("INVALID_LIBRARY");
+    Rules next; if (!Parse(doc,lang,next)) return SysOpResult::Error("INVALID_LIBRARY");
     if (next.library.id != s_rules.library.id) return SysOpResult::Error("LIBRARY_CONFLICT");
     // 正在等待的步骤不能被隐式删除/重置；编辑器须先显式处理进度。
     for (const auto &c : next.chains) {
@@ -279,11 +444,11 @@ SysOpResult SysSpecials::replaceLibrary(const JsonDocument &doc,uint32_t expecte
         State initial; initial.chain = c.id; initial.next = c.steps.front().id;
         s_states.push_back(initial); added = true;
     }
-    if (added && !SaveState(current_lang_)) {
+    if (added && !SaveState(lang)) {
         s_states.resize(previous_states); return SysOpResult::Error("SAVE_FAILED");
     }
     // 内容和规则是同一文件提交；保存失败不发布新内存库，已创建状态最多成为未使用记录。
-    if (!SysPrescript::WriteJson(HAL::FatStorage::FileSystem(),TerminalLang::SpecialsPath(current_lang_),doc)) return SysOpResult::Error("SAVE_FAILED");
+    if (!SysPrescript::WriteJson(HAL::FatStorage::FileSystem(),TerminalLang::SpecialsPath(lang),doc)) return SysOpResult::Error("SAVE_FAILED");
     s_rules=std::move(next);
     return SysOpResult::Ok("UPDATED");
 }

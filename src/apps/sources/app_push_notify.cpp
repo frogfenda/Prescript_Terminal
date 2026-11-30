@@ -176,111 +176,189 @@ public:
 AppPushNotify instancePushNotify;
 AppBase *appPushNotify = &instancePushNotify;
 
-// ===== 【蓝牙命令区】PUSH 推送 / SPC 特殊指令 =====
-// TODO(推送协议统一)：TEXT/SHOW/NOW/FIRE目前仅作旧协议转接；后续统一外部命令，
-// 同步迁移手机/Web/NFC、ACK及同步协议后再删除旧别名。跟踪：docs/refactors/prescript-catalog.md。
-// SPC 组需要调用本页面的触发函数，因此和 PUSH 组一起放在推送应用里；特殊指令数据仍由 sysSpecials 管理。
+// ===== 【蓝牙命令区】PUSH 推送 =====
+// 统一推送入口（PUSH 组 v3）：支持 content / random / special 三类来源与投递选项，
+// 替代已移除的旧 PUSH.TEXT / PUSH.SHOW / PUSH.NOW / SPC.* 命令，BLE / NFC / 串口共用。
 
-static const SysCmdArgSpec kPushTextArgs[] = {
-    SYS_ARG_REST("text", 1, 0, ARG_TRIM),
-};
-
-// PUSH.TEXT：把一条自定义指令送入提醒队列，按顺序弹出。
-static void Cmd_PushText(SysCmdCtx &ctx, const SysCmdArgs &args)
+// PUSH.SEND：按 JSON 载荷执行统一推送（支持直发或通过 XFER 分块上传长文本）。
+static void Cmd_PushSend(SysCmdCtx &ctx, const SysCmdArgs &args)
 {
-    DeliveryOptions options; options.presentation=SysReminderPresentation::ReturnToPrevious;
-    ctx.ack(SysReminder_Submit(PrescriptRequest::Direct(args.str(0)),options));
-}
-
-// PUSH.SHOW：固定三个字段；标题、颜色允许留空，正文为 Rest，原有 PUSH.TEXT 的正文语义保持不变。
-static const SysCmdArgSpec kPushShowArgs[] = {
-    SYS_ARG_STR("title", 0, PrescriptConst::PUSH_TITLE_MAX_BYTES, ARG_TRIM),
-    SYS_ARG_STR("color", 0, 7, ARG_TRIM),
-    SYS_ARG_REST("text", 1, 0, ARG_TRIM),
-};
-
-static void Cmd_PushShow(SysCmdCtx &ctx, const SysCmdArgs &args)
-{
-    uint16_t color = 0x07FF;
-    if (args.len(1) && !SysProtocol_ParseColor(args.str(1), color))
+    JsonDocument doc(SysPsramJsonAllocator::Instance());
+    const auto err = deserializeJson(doc, args.jsonPayload(), args.jsonLength());
+    if (err == DeserializationError::NoMemory || doc.overflowed())
     {
-        ctx.error("ARG_FORMAT", "color");
+        ctx.error("OUT_OF_MEMORY");
         return;
     }
-    // 标题是单行字段，拒绝转义还原后的控制字符；正文仍可使用换行。
-    for (const char *p = args.str(0); *p; ++p)
-        if (static_cast<uint8_t>(*p) < 0x20 || *p == 0x7F)
+    if (err || !doc.is<JsonObject>())
+    {
+        ctx.error("ARG_FORMAT", "payload");
+        return;
+    }
+
+    const JsonVariantConst source_val = doc["source"];
+    if (source_val.isUnbound() || source_val.isNull())
+    {
+        ctx.error("ARG_MISSING", "source");
+        return;
+    }
+    if (!source_val.is<const char *>())
+    {
+        ctx.error("ARG_FORMAT", "source");
+        return;
+    }
+    const char *source = source_val.as<const char *>();
+    const bool is_content = (strcmp(source, "content") == 0);
+    const bool is_random = (strcmp(source, "random") == 0);
+    const bool is_special = (strcmp(source, "special") == 0);
+    if (!is_content && !is_random && !is_special)
+    {
+        ctx.error("ARG_RANGE", "source");
+        return;
+    }
+
+    DeliveryOptions options;
+    options.delivery = is_special ? SysReminderDelivery::Immediate : SysReminderDelivery::Queue;
+    options.presentation = is_special ? SysReminderPresentation::Interrupt : SysReminderPresentation::ReturnToPrevious;
+
+    const JsonVariantConst delivery_val = doc["delivery"];
+    if (!delivery_val.isUnbound() && !delivery_val.isNull())
+    {
+        if (!delivery_val.is<const char *>())
         {
-            ctx.error("ARG_FORMAT", "title");
+            ctx.error("ARG_FORMAT", "delivery");
             return;
         }
-    PrescriptContentView content(args.str(2)); content.color=color;
-    // 旧SHOW的空标题仍代表默认标题；内部视图则允许用非空指针明确提供空标题。
-    content.title=args.len(0) ? args.str(0) : nullptr;
-    DeliveryOptions options; options.presentation=SysReminderPresentation::ReturnToPrevious;
-    ctx.ack(SysReminder_Submit(PrescriptRequest::Direct(content),options));
-}
+        const char *d = delivery_val.as<const char *>();
+        if (strcmp(d, "queue") == 0)
+            options.delivery = SysReminderDelivery::Queue;
+        else if (strcmp(d, "immediate") == 0)
+            options.delivery = SysReminderDelivery::Immediate;
+        else
+        {
+            ctx.error("ARG_RANGE", "delivery");
+            return;
+        }
+    }
 
-// PUSH.NOW：保留旧命令名，实际按现有行为将随机指令排队。
-static void Cmd_PushNow(SysCmdCtx &ctx, const SysCmdArgs &)
-{
-    DeliveryOptions options; options.presentation=SysReminderPresentation::ReturnToPrevious;
-    ctx.ack(SysReminder_Submit(PrescriptRequest::Random(),options));
+    const JsonVariantConst pres_val = doc["presentation"];
+    if (!pres_val.isUnbound() && !pres_val.isNull())
+    {
+        if (!pres_val.is<const char *>())
+        {
+            ctx.error("ARG_FORMAT", "presentation");
+            return;
+        }
+        const char *p = pres_val.as<const char *>();
+        if (strcmp(p, "return") == 0)
+            options.presentation = SysReminderPresentation::ReturnToPrevious;
+        else if (strcmp(p, "interrupt") == 0)
+            options.presentation = SysReminderPresentation::Interrupt;
+        else
+        {
+            ctx.error("ARG_RANGE", "presentation");
+            return;
+        }
+    }
+
+    PrescriptId actual_id;
+    SysOpResult res = SysOpResult::Error("INVALID_SOURCE");
+    if (is_content)
+    {
+        const JsonVariantConst content_val = doc["content"];
+        if (content_val.isUnbound() || content_val.isNull())
+        {
+            ctx.error("ARG_MISSING", "content");
+            return;
+        }
+        if (!content_val.is<JsonObjectConst>())
+        {
+            ctx.error("ARG_FORMAT", "content");
+            return;
+        }
+        PrescriptContent parsed;
+        res = SysPrescript::DecodeNewContent(content_val.as<JsonObjectConst>(), true, parsed);
+        if (!res.ok())
+        {
+            ctx.ack(res);
+            return;
+        }
+        res = SysReminder_Submit(PrescriptRequest::Direct(PrescriptContentView(parsed)), options, &actual_id);
+    }
+    else if (is_random)
+    {
+        res = SysReminder_Submit(PrescriptRequest::Random(), options, &actual_id);
+    }
+    else
+    {
+        const JsonVariantConst target_val = doc["target_id"];
+        if (target_val.isUnbound() || target_val.isNull())
+        {
+            ctx.error("ARG_MISSING", "target_id");
+            return;
+        }
+        if (!target_val.is<const char *>())
+        {
+            ctx.error("ARG_FORMAT", "target_id");
+            return;
+        }
+        const char *target_id = target_val.as<const char *>();
+        if (target_id[0] == '\0')
+        {
+            ctx.error("ARG_MISSING", "target_id");
+            return;
+        }
+        bool restart = true;
+        const JsonVariantConst mode_val = doc["mode"];
+        if (!mode_val.isUnbound() && !mode_val.isNull())
+        {
+            if (!mode_val.is<const char *>())
+            {
+                ctx.error("ARG_FORMAT", "mode");
+                return;
+            }
+            const char *mode = mode_val.as<const char *>();
+            if (strcmp(mode, "restart") == 0)
+                restart = true;
+            else if (strcmp(mode, "continue") == 0)
+                restart = false;
+            else
+            {
+                ctx.error("ARG_RANGE", "mode");
+                return;
+            }
+        }
+        res = SysReminder_Submit(PrescriptRequest::SpecialStrict(target_id, restart), options, &actual_id);
+    }
+
+    if (!res.ok())
+    {
+        ctx.ack(res);
+        return;
+    }
+
+    JsonDocument reply(SysPsramJsonAllocator::Instance());
+    reply["status"] = (options.delivery == SysReminderDelivery::Queue) ? "queued" : "presented";
+    reply["source"] = source;
+    reply["id"] = actual_id.empty() ? String("") : actual_id.string();
+    if (reply.overflowed())
+    {
+        ctx.error("OUT_OF_MEMORY");
+        return;
+    }
+    ctx.data(reply);
+    ctx.ack(res);
 }
 
 static const SysCmdSpec kPushCmds[] = {
-    {"TEXT", kPushTextArgs, SYS_COUNT_OF(kPushTextArgs), 0, Cmd_PushText, nullptr},
-    {"SHOW", kPushShowArgs, SYS_COUNT_OF(kPushShowArgs), 0, Cmd_PushShow, nullptr},
-    {"NOW", nullptr, 0, 0, Cmd_PushNow, nullptr},
+    {"SEND", nullptr, 0, CMD_JSON_PAYLOAD | CMD_ALLOW_XFER, Cmd_PushSend, nullptr},
 };
 
-static const SysCmdGroup kPushGroup = {"PUSH", 2, SRC_ALL, kPushCmds, SYS_COUNT_OF(kPushCmds)};
-
-static const SysCmdArgSpec kSpcIdArgs[] = {
-    SYS_ARG_REST("id", 1, 36, ARG_TRIM),
-};
-
-// SPC.FIRE：强制触发指定特殊指令。
-static void Cmd_SpcFire(SysCmdCtx &ctx, const SysCmdArgs &args)
-{
-    DeliveryOptions options; options.delivery=SysReminderDelivery::Immediate;
-    ctx.ack(SysReminder_Submit(PrescriptRequest::Special(args.str(0)),options));
-}
-
-// SPC.TEXT：查询指定特殊指令当前的正文 → DAT {"id","text"}。
-static void Cmd_SpcText(SysCmdCtx &ctx, const SysCmdArgs &args)
-{
-    String text;
-    if (!sysSpecials.textByID(args.string(0), text))
-    {
-        ctx.error("NOT_FOUND", args.string(0));
-        return;
-    }
-    JsonDocument document(SysPsramJsonAllocator::Instance());
-    document["id"] = args.str(0);
-    document["text"] = text;
-    ctx.data(document);
-    ctx.ok("OK");
-}
-
-// SPC.LIST：逐条输出特殊指令元数据。
-static bool Stream_SpcList(uint16_t index, JsonDocument &out)
-{
-    return sysSpecials.metaAt(index, out);
-}
-
-static const SysCmdSpec kSpcCmds[] = {
-    {"LIST", nullptr, 0, CMD_SYNC, nullptr, Stream_SpcList},
-    {"TEXT", kSpcIdArgs, SYS_COUNT_OF(kSpcIdArgs), 0, Cmd_SpcText, nullptr},
-    {"FIRE", kSpcIdArgs, SYS_COUNT_OF(kSpcIdArgs), 0, Cmd_SpcFire, nullptr},
-};
-
-static const SysCmdGroup kSpcGroup = {"SPC", 1, SRC_ALL, kSpcCmds, SYS_COUNT_OF(kSpcCmds)};
+static const SysCmdGroup kPushGroup = {"PUSH", 3, SRC_ALL, kPushCmds, SYS_COUNT_OF(kPushCmds)};
 
 static void PushNotify_RegisterCommands()
 {
     SysCommand_RegisterGroup(&kPushGroup);
-    SysCommand_RegisterGroup(&kSpcGroup);
 }
 
 // ===== 【蓝牙命令区结束】 =====

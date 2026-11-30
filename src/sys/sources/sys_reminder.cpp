@@ -34,7 +34,8 @@ namespace
     }
 }
 
-SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOptions &options)
+SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOptions &options,
+                               PrescriptId *out_content_id)
 {
     if ((options.delivery != SysReminderDelivery::Queue && options.delivery != SysReminderDelivery::Immediate &&
          options.delivery != SysReminderDelivery::CurrentPage) ||
@@ -50,7 +51,10 @@ SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOp
     if (options.event_id)
         for (size_t i = 0; i < s_count; ++i) {
             const auto &item = s_pending[(s_head + i) % MAX_PENDING_REMINDERS];
-            if (item.source == options.source && item.event_id == options.event_id) return SysOpResult::Ok("QUEUED");
+            if (item.source == options.source && item.event_id == options.event_id) {
+                if (out_content_id) *out_content_id = item.snapshot.id;
+                return SysOpResult::Ok("QUEUED");
+            }
         }
     if (options.delivery == SysReminderDelivery::Queue && s_count >= MAX_PENDING_REMINDERS) {
         // 满队列的来源可在主循环重试；不复制、不抽取、不推进，也不逐帧刷日志。
@@ -75,6 +79,13 @@ SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOp
         String id(request.special_id);
         if (id.length() != strlen(request.special_id)) return SysOpResult::Error("OUT_OF_MEMORY");
         id.trim(); if (id.isEmpty()) return SysOpResult::Error("EMPTY_ID");
+        if (request.strict_special) {
+            const auto status = sysSpecials.selectTarget(id, request.special_restart, snapshot, selection);
+            if (status == SysSpecialSelectStatus::NotFound) return SysOpResult::Error("NOT_FOUND", id);
+            if (status == SysSpecialSelectStatus::Completed) return SysOpResult::Error("STATE_CONFLICT", "chain_completed");
+            if (status == SysSpecialSelectStatus::OutOfMemory) return SysOpResult::Error("OUT_OF_MEMORY");
+            break;
+        }
         const bool known = sysSpecials.hasID(id);
         if (!sysSpecials.selectForced(id, snapshot, selection)) return SysOpResult::Error("OUT_OF_MEMORY");
         // 包括结果细节在内的文字均在commit前准备，状态保存后只有移动/导航。
@@ -84,6 +95,7 @@ SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOp
     }
     }
     if (!sysSpecials.commit(selection)) return SysOpResult::Error("SAVE_FAILED");
+    if (out_content_id) *out_content_id = snapshot.id;
 
     if (options.delivery == SysReminderDelivery::Queue) {
         auto &pending = s_pending[(s_head + s_count) % MAX_PENDING_REMINDERS];

@@ -76,6 +76,27 @@ bool Fallback(SystemLang_t lang,const char *type,OracleAnswer &out) {
     content.flags&=~PRESCRIPT_APPLY_TARGET; last=content.id;
     out.content=std::move(content); return true;
 }
+bool EncodeRules(const Rules &rules, SystemLang_t lang, uint32_t revision, JsonDocument &out) {
+    out.clear();
+    SysPrescript::EncodeLibrary(rules.library, lang, "oracle", out);
+    out["revision"] = revision;
+    JsonArray entries = out["entries"].to<JsonArray>();
+    for (const auto &e : rules.entries) {
+        JsonObject o = entries.add<JsonObject>();
+        o["content_id"] = e.content.string();
+        o["type"] = e.type.c_str();
+        o["weight"] = e.weight;
+    }
+    return !out.overflowed();
+}
+bool SaveRules(SystemLang_t lang) {
+    if (!s_valid || !HAL::FatStorage::IsMountedForEsp() || s_rules.library.revision == UINT32_MAX) return false;
+    JsonDocument doc(SysPsramJsonAllocator::Instance());
+    if (!EncodeRules(s_rules, lang, s_rules.library.revision + 1, doc)) return false;
+    if (!SysPrescript::WriteJson(HAL::FatStorage::FileSystem(), TerminalLang::OraclePath(lang), doc)) return false;
+    ++s_rules.library.revision;
+    return true;
+}
 }
 void SysOracle::begin(SystemLang_t lang) {
     loaded_lang_=lang; s_loaded=true; s_valid=false; s_rules=Rules{};
@@ -90,6 +111,22 @@ void SysOracle::begin(SystemLang_t lang) {
         Serial.println("[纺织机] 内容、规则或迁移保存失败，保留原数据，使用内置提示。"); return;
     }
     s_rules=std::move(next); s_valid=true;
+}
+bool SysOracle::isLoaded(SystemLang_t lang) const { return s_loaded && loaded_lang_ == lang; }
+bool SysOracle::ready(SystemLang_t lang) const { return isLoaded(lang) && s_valid && HAL::FatStorage::IsMountedForEsp(); }
+PrescriptId SysOracle::libraryId() const { return s_valid ? s_rules.library.id : PrescriptId{}; }
+uint32_t SysOracle::revision() const { return s_valid ? s_rules.library.revision : 0; }
+size_t SysOracle::count() const { return (s_valid && HAL::FatStorage::IsMountedForEsp()) ? s_rules.library.contents.size() : 0; }
+const PrescriptContent *SysOracle::at(size_t index) const {
+    return index < count() ? &s_rules.library.contents[index] : nullptr;
+}
+const PrescriptContent *SysOracle::find(const PrescriptId &id) const {
+    return (s_valid && HAL::FatStorage::IsMountedForEsp()) ? SysPrescript::Find(s_rules.library, id) : nullptr;
+}
+bool SysOracle::isContentInUse(const PrescriptId &id) const {
+    if (!s_valid) return false;
+    for (const auto &e : s_rules.entries) if (e.content == id) return true;
+    return false;
 }
 bool SysOracle::ensureLoaded(SystemLang_t lang) {
     if (!s_loaded || loaded_lang_!=lang) begin(lang);
@@ -116,12 +153,93 @@ bool SysOracle::drawByType(const char *type,SystemLang_t lang,OracleAnswer &out)
     }
     return false;
 }
+SysOpResult SysOracle::exportLibrary(SystemLang_t lang, JsonDocument &out) const {
+    if (!isLoaded(lang)) return SysOpResult::Error("LANG_NOT_LOADED");
+    if (!ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    if (!EncodeRules(s_rules, lang, s_rules.library.revision, out)) return SysOpResult::Error("OUT_OF_MEMORY");
+    return SysOpResult::Ok("OK");
+}
+SysOpResult SysOracle::addContent(SystemLang_t lang, const PrescriptContent &item, bool check_revision,
+                                  uint32_t expected_revision, PrescriptContent *out_saved) {
+    if (!isLoaded(lang)) return SysOpResult::Error("LANG_NOT_LOADED");
+    if (!ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    if (check_revision && expected_revision != s_rules.library.revision) return SysOpResult::Error("REVISION_CONFLICT");
+    PrescriptContent temp;
+    temp.id = item.id.empty() ? PrescriptId::generate() : item.id;
+    if (item.id.empty()) {
+        while (SysPrescript::Find(s_rules.library, temp.id)) temp.id = PrescriptId::generate();
+    } else if (SysPrescript::Find(s_rules.library, temp.id)) {
+        return SysOpResult::Error("ALREADY_EXISTS");
+    }
+    if (!temp.text.assign(item.text.c_str()) ||
+        ((item.flags & PRESCRIPT_HAS_TITLE) && !temp.title.assign(item.title.c_str())))
+        return SysOpResult::Error("OUT_OF_MEMORY");
+    temp.color = item.color; temp.audio = item.audio; temp.flags = item.flags;
+    JsonDocument check(SysPsramJsonAllocator::Instance());
+    SysPrescript::Encode(temp, check.to<JsonObject>());
+    PrescriptContent staged;
+    if (check.overflowed()) return SysOpResult::Error("OUT_OF_MEMORY");
+    if (!SysPrescript::Decode(check.as<JsonObjectConst>(), staged)) return SysOpResult::Error("INVALID_CONTENT");
+    const PrescriptId saved_id = staged.id;
+    auto &items = s_rules.library.contents;
+    items.push_back(std::move(staged));
+    if (SaveRules(lang)) {
+        if (out_saved) {
+            const auto *stored = find(saved_id);
+            if (stored) {
+                JsonDocument copy(SysPsramJsonAllocator::Instance());
+                SysPrescript::Encode(*stored, copy.to<JsonObject>());
+                (void)SysPrescript::Decode(copy.as<JsonObjectConst>(), *out_saved);
+            }
+        }
+        return SysOpResult::Ok("ADDED", saved_id.string());
+    }
+    items.pop_back();
+    return SysOpResult::Error("SAVE_FAILED");
+}
+SysOpResult SysOracle::updateContent(SystemLang_t lang, const PrescriptContent &content, bool check_revision,
+                                     uint32_t expected_revision) {
+    if (!isLoaded(lang)) return SysOpResult::Error("LANG_NOT_LOADED");
+    if (!ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    if (check_revision && expected_revision != s_rules.library.revision) return SysOpResult::Error("REVISION_CONFLICT");
+    JsonDocument check(SysPsramJsonAllocator::Instance());
+    SysPrescript::Encode(content, check.to<JsonObject>());
+    PrescriptContent next;
+    if (check.overflowed()) return SysOpResult::Error("OUT_OF_MEMORY");
+    if (!SysPrescript::Decode(check.as<JsonObjectConst>(), next)) return SysOpResult::Error("INVALID_CONTENT");
+    const PrescriptId target_id = content.id;
+    for (auto &item : s_rules.library.contents) if (item.id == target_id) {
+        PrescriptContent previous = std::move(item); item = std::move(next);
+        if (SaveRules(lang)) return SysOpResult::Ok("UPDATED", target_id.string());
+        item = std::move(previous); return SysOpResult::Error("SAVE_FAILED");
+    }
+    return SysOpResult::Error("NOT_FOUND");
+}
+SysOpResult SysOracle::deleteContent(SystemLang_t lang, const PrescriptId &requested, bool check_revision,
+                                     uint32_t expected_revision) {
+    const PrescriptId id = requested;
+    if (!isLoaded(lang)) return SysOpResult::Error("LANG_NOT_LOADED");
+    if (!ready(lang)) return SysOpResult::Error("STORAGE_UNAVAILABLE");
+    if (check_revision && expected_revision != s_rules.library.revision) return SysOpResult::Error("REVISION_CONFLICT");
+    auto &items = s_rules.library.contents;
+    for (size_t i = 0; i < items.size(); ++i) if (items[i].id == id) {
+        if (isContentInUse(id)) return SysOpResult::Error("CONTENT_IN_USE");
+        PrescriptContent previous = std::move(items[i]); items.erase(items.begin() + i);
+        if (SaveRules(lang)) return SysOpResult::Ok("DELETED", id.string());
+        items.insert(items.begin() + i, std::move(previous)); return SysOpResult::Error("SAVE_FAILED");
+    }
+    return SysOpResult::Error("NOT_FOUND");
+}
 SysOpResult SysOracle::replaceLibrary(const JsonDocument &doc,uint32_t expected) {
+    return replaceLibrary(loaded_lang_, doc, expected);
+}
+SysOpResult SysOracle::replaceLibrary(SystemLang_t lang, const JsonDocument &doc, uint32_t expected) {
+    if (!isLoaded(lang)) return SysOpResult::Error("LANG_NOT_LOADED");
     if (!s_valid || !HAL::FatStorage::IsMountedForEsp()) return SysOpResult::Error("STORAGE_UNAVAILABLE");
     if (expected!=s_rules.library.revision || expected==UINT32_MAX || doc["revision"].as<uint32_t>()!=expected+1) return SysOpResult::Error("REVISION_CONFLICT");
-    Rules next; if (!Parse(doc,loaded_lang_,next)) return SysOpResult::Error("INVALID_LIBRARY");
+    Rules next; if (!Parse(doc,lang,next)) return SysOpResult::Error("INVALID_LIBRARY");
     if (next.library.id != s_rules.library.id) return SysOpResult::Error("LIBRARY_CONFLICT");
-    if (!SysPrescript::WriteJson(HAL::FatStorage::FileSystem(),TerminalLang::OraclePath(loaded_lang_),doc)) return SysOpResult::Error("SAVE_FAILED");
+    if (!SysPrescript::WriteJson(HAL::FatStorage::FileSystem(),TerminalLang::OraclePath(lang),doc)) return SysOpResult::Error("SAVE_FAILED");
     s_rules=std::move(next);
     return SysOpResult::Ok("UPDATED");
 }

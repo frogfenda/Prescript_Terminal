@@ -15,6 +15,8 @@ struct PrescriptRequest
     SysPrescriptSource source = SysPrescriptSource::Content;
     PrescriptContentView content;
     const char *special_id = nullptr;
+    bool special_restart = true;
+    bool strict_special = false;
 
     static PrescriptRequest Direct(const PrescriptContentView &content) {
         PrescriptRequest request; request.content = content; return request;
@@ -24,6 +26,14 @@ struct PrescriptRequest
     }
     static PrescriptRequest Special(const char *id) {
         PrescriptRequest request; request.source = SysPrescriptSource::Special; request.special_id = id; return request;
+    }
+    static PrescriptRequest SpecialStrict(const char *id, bool restart) {
+        PrescriptRequest request;
+        request.source = SysPrescriptSource::Special;
+        request.special_id = id;
+        request.special_restart = restart;
+        request.strict_special = true;
+        return request;
     }
 };
 
@@ -52,7 +62,8 @@ struct DeliveryOptions
  * 返回QUEUED/PRESENTED/PREPARED，特殊立即触发沿用TRIGGERED或NOT_FOUND警告；
  * 错误保留QUEUE_FULL、OUT_OF_MEMORY、SAVE_FAILED以及公共属性/投递选项校验结果。
  */
-SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOptions &options = {});
+SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOptions &options = {},
+                               PrescriptId *out_content_id = nullptr);
 /** 显式取消计时会话时移除同来源尚未展示的提示；不撤销展示，不影响邮箱和其它来源。 */
 void SysReminder_CancelClock(SysClockReminderSource source);
 /** 主循环串行展示；PushNotify/Prescript忙时等待，队列中的全部内容属性已经冻结。 */

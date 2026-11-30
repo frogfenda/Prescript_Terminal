@@ -89,11 +89,17 @@ namespace PrescriptConst
     constexpr uint8_t MAX_CHAR_CHAINS = 8;
     // 【蓝牙指令协议 v2】一行请求最长字节数（含结尾换行），命令行队列槽位，以及每条命令最多的参数个数。
     constexpr uint16_t CMD_LINE_MAX = 512;
+    // 统一内容与长对象分段传输边界：正文/标题按 UTF-8 字节计限，整库上传/导出在 PSRAM 中受硬上限约束。
+    constexpr uint16_t PRESCRIPT_TEXT_MAX_BYTES = 1024;
     // 自定义推送标题按 UTF-8 字节计限；实际显示按标题字体宽度省略，不能按字节裁断中文。
     constexpr uint8_t PUSH_TITLE_MAX_BYTES = 64;
+    constexpr uint32_t XFER_MAX_UPLOAD_BYTES = 65536;
+    constexpr uint32_t XFER_MAX_EXPORT_BYTES = 65536;
+    constexpr uint16_t XFER_CHUNK_MAX_BYTES = 256;
+    constexpr uint32_t XFER_TIMEOUT_MS = 15000;
     constexpr uint8_t MAX_CMD_QUEUE = 8;
     constexpr uint8_t MAX_CMD_ARGS = 8;
-    // 已注册命令组上限；当前 11 组，留出新应用的余量。
+    // 已注册命令组上限；为 SYS/XFER/LIB 及各业务组留出余量。
     constexpr uint8_t MAX_CMD_GROUPS = 16;
     // 蓝牙回包发送缓冲（PSRAM 字节环）。快照中的完整行在空间足够时入环，再按 MTU 拆分。
     constexpr uint32_t BLE_TX_BUFFER_BYTES = 16384;
