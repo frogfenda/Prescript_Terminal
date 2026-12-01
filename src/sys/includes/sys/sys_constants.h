@@ -86,7 +86,8 @@ namespace PrescriptConst
     constexpr uint8_t MAX_COIN_COUNT = 18;
     constexpr uint8_t MAX_ALARMS = 10;
     constexpr uint8_t MAX_SCHEDULES = 15;
-    constexpr uint8_t MAX_CHAR_CHAINS = 8;
+    constexpr uint8_t MAX_CHAR_CHAINS = 32;
+    constexpr uint8_t MAX_CHAIN_STEPS = 64;
     // 【蓝牙指令协议 v2】一行请求最长字节数（含结尾换行），命令行队列槽位，以及每条命令最多的参数个数。
     constexpr uint16_t CMD_LINE_MAX = 512;
     // 统一内容与长对象分段传输边界：正文/标题按 UTF-8 字节计限，整库上传/导出在 PSRAM 中受硬上限约束。

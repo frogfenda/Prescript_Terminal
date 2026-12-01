@@ -613,7 +613,7 @@ static LibMetaSnapshot LibReadMeta(LibKind kind, SystemLang_t lang)
         {
             snap.library_id = sysSpecials.libraryId();
             snap.revision = sysSpecials.revision();
-            snap.count = sysSpecials.count();
+            snap.count = sysSpecials.chainCount();
         }
         break;
     case LibKind::Oracle:
@@ -651,7 +651,7 @@ static const PrescriptContent *LibFindItem(LibKind kind, SystemLang_t lang, cons
     switch (kind)
     {
     case LibKind::Ordinary: return SysOrdinaryPrescripts::Find(lang, id);
-    case LibKind::Special: return sysSpecials.ready(lang) ? sysSpecials.find(id) : nullptr;
+    case LibKind::Special: return nullptr;
     case LibKind::Oracle: return sysOracle.ready(lang) ? sysOracle.find(id) : nullptr;
     }
     return nullptr;
@@ -662,7 +662,7 @@ static const PrescriptContent *LibItemAt(LibKind kind, SystemLang_t lang, size_t
     switch (kind)
     {
     case LibKind::Ordinary: return SysOrdinaryPrescripts::At(lang, index);
-    case LibKind::Special: return sysSpecials.ready(lang) ? sysSpecials.at(index) : nullptr;
+    case LibKind::Special: return nullptr;
     case LibKind::Oracle: return sysOracle.ready(lang) ? sysOracle.at(index) : nullptr;
     }
     return nullptr;
@@ -708,7 +708,7 @@ static void Cmd_LibInfo(SysCmdCtx &ctx, const SysCmdArgs &args)
             row["library_id"] = meta.library_id.empty() ? String("") : meta.library_id.string();
             row["revision"] = meta.revision;
             row["count"] = static_cast<uint32_t>(meta.count);
-            row["schema_version"] = 2;
+            row["schema_version"] = (k == LibKind::Special) ? 3 : 2;
             if (row.overflowed())
             {
                 ctx.error("OUT_OF_MEMORY");
@@ -722,7 +722,7 @@ static void Cmd_LibInfo(SysCmdCtx &ctx, const SysCmdArgs &args)
     ctx.ok("END", String(static_cast<unsigned long>(emitted)));
 }
 
-// LIB.LIST：按 offset/limit + expected_revision 分页读取内容列表，末尾附 meta 汇总行。
+// LIB.LIST：按 offset/limit + expected_revision 分页读取内容列表，末尾附 meta 汇总行（special 请改用 SPC.LIST/SPC.GET）。
 static void Cmd_LibList(SysCmdCtx &ctx, const SysCmdArgs &args)
 {
     JsonDocument req(SysPsramJsonAllocator::Instance());
@@ -737,6 +737,11 @@ static void Cmd_LibList(SysCmdCtx &ctx, const SysCmdArgs &args)
         !LibParseLang(ctx, req["lang"], true, true, has_lang, lang) ||
         !LibParseExpectedRevision(ctx, req["expected_revision"], false, has_rev, expected_rev))
         return;
+    if (kind == LibKind::Special)
+    {
+        ctx.error("UNSUPPORTED_KIND", "special");
+        return;
+    }
 
     uint32_t offset = 0;
     const JsonVariantConst offset_val = req["offset"];
@@ -839,6 +844,11 @@ static void Cmd_LibGet(SysCmdCtx &ctx, const SysCmdArgs &args)
         !LibParseLang(ctx, req["lang"], true, true, has_lang, lang) ||
         !LibParseUuid(ctx, req["id"], id))
         return;
+    if (kind == LibKind::Special)
+    {
+        ctx.error("UNSUPPORTED_KIND", "special");
+        return;
+    }
 
     LibMetaSnapshot meta;
     if (!LibEnsureReady(ctx, kind, lang, meta))
@@ -862,7 +872,7 @@ static void Cmd_LibGet(SysCmdCtx &ctx, const SysCmdArgs &args)
     ctx.ok("DONE");
 }
 
-// LIB.ADD：向指定库新增一条内容（支持客户端指定 UUID 或由设备生成 UUIDv4）。
+// LIB.ADD：向指定库新增一条内容（支持客户端指定 UUID 或由设备生成 UUIDv4；special 请改用 SPC.STEP_ADD）。
 static void Cmd_LibAdd(SysCmdCtx &ctx, const SysCmdArgs &args)
 {
     JsonDocument req(SysPsramJsonAllocator::Instance());
@@ -877,6 +887,11 @@ static void Cmd_LibAdd(SysCmdCtx &ctx, const SysCmdArgs &args)
         !LibParseLang(ctx, req["lang"], true, true, has_lang, lang) ||
         !LibParseExpectedRevision(ctx, req["expected_revision"], false, has_rev, expected_rev))
         return;
+    if (kind == LibKind::Special)
+    {
+        ctx.error("UNSUPPORTED_KIND", "special");
+        return;
+    }
 
     const JsonVariantConst item_val = req["item"];
     if (item_val.isUnbound() || item_val.isNull())
@@ -910,7 +925,7 @@ static void Cmd_LibAdd(SysCmdCtx &ctx, const SysCmdArgs &args)
         res = SysOrdinaryPrescripts::AddContent(lang, parsed, has_rev, expected_rev, &saved);
         break;
     case LibKind::Special:
-        res = sysSpecials.addContent(lang, parsed, has_rev, expected_rev, &saved);
+        res = SysOpResult::Error("UNSUPPORTED_KIND", "special");
         break;
     case LibKind::Oracle:
         res = sysOracle.addContent(lang, parsed, has_rev, expected_rev, &saved);
@@ -940,7 +955,7 @@ static void Cmd_LibAdd(SysCmdCtx &ctx, const SysCmdArgs &args)
     ctx.ack(res);
 }
 
-// LIB.UPDATE：按 PATCH 语义局部更新指定内容，返回规范化后的新记录与新版本号。
+// LIB.UPDATE：按 PATCH 语义局部更新指定内容，返回规范化后的新记录与新版本号（special 请改用 SPC.STEP_UPDATE）。
 static void Cmd_LibUpdate(SysCmdCtx &ctx, const SysCmdArgs &args)
 {
     JsonDocument req(SysPsramJsonAllocator::Instance());
@@ -957,6 +972,11 @@ static void Cmd_LibUpdate(SysCmdCtx &ctx, const SysCmdArgs &args)
         !LibParseUuid(ctx, req["id"], id) ||
         !LibParseExpectedRevision(ctx, req["expected_revision"], false, has_rev, expected_rev))
         return;
+    if (kind == LibKind::Special)
+    {
+        ctx.error("UNSUPPORTED_KIND", "special");
+        return;
+    }
 
     const JsonVariantConst patch_val = req["patch"];
     if (patch_val.isUnbound() || patch_val.isNull())
@@ -1001,7 +1021,7 @@ static void Cmd_LibUpdate(SysCmdCtx &ctx, const SysCmdArgs &args)
         res = SysOrdinaryPrescripts::UpdateContent(lang, updated, has_rev, expected_rev);
         break;
     case LibKind::Special:
-        res = sysSpecials.updateContent(lang, updated, has_rev, expected_rev);
+        res = SysOpResult::Error("UNSUPPORTED_KIND", "special");
         break;
     case LibKind::Oracle:
         res = sysOracle.updateContent(lang, updated, has_rev, expected_rev);
@@ -1033,7 +1053,7 @@ static void Cmd_LibUpdate(SysCmdCtx &ctx, const SysCmdArgs &args)
     ctx.ack(res);
 }
 
-// LIB.DELETE：按 UUID 删除指定内容；特殊库/纺织机若仍被规则引用则返回 CONTENT_IN_USE。
+// LIB.DELETE：按 UUID 删除指定内容（special 请改用 SPC.CHAIN_DEL / SPC.STEP_DEL）。
 static void Cmd_LibDelete(SysCmdCtx &ctx, const SysCmdArgs &args)
 {
     JsonDocument req(SysPsramJsonAllocator::Instance());
@@ -1050,6 +1070,11 @@ static void Cmd_LibDelete(SysCmdCtx &ctx, const SysCmdArgs &args)
         !LibParseUuid(ctx, req["id"], id) ||
         !LibParseExpectedRevision(ctx, req["expected_revision"], false, has_rev, expected_rev))
         return;
+    if (kind == LibKind::Special)
+    {
+        ctx.error("UNSUPPORTED_KIND", "special");
+        return;
+    }
 
     LibMetaSnapshot meta;
     if (!LibEnsureReady(ctx, kind, lang, meta))
@@ -1062,7 +1087,7 @@ static void Cmd_LibDelete(SysCmdCtx &ctx, const SysCmdArgs &args)
         res = SysOrdinaryPrescripts::DeleteContent(lang, id, has_rev, expected_rev);
         break;
     case LibKind::Special:
-        res = sysSpecials.deleteContent(lang, id, has_rev, expected_rev);
+        res = SysOpResult::Error("UNSUPPORTED_KIND", "special");
         break;
     case LibKind::Oracle:
         res = sysOracle.deleteContent(lang, id, has_rev, expected_rev);
@@ -1159,7 +1184,7 @@ static void Cmd_LibExport(SysCmdCtx &ctx, const SysCmdArgs &args)
     chunk_meta["lang"] = TerminalLang::Code(lang);
     chunk_meta["library_id"] = meta.library_id.string();
     chunk_meta["revision"] = meta.revision;
-    chunk_meta["schema_version"] = 2;
+    chunk_meta["schema_version"] = (kind == LibKind::Special) ? 3 : 2;
     (void)ctx.sendChunkedBytes(buffer, bytes_len, chunk_meta);
     if (buffer)
         SysPsramJsonAllocator::Instance()->deallocate(buffer);

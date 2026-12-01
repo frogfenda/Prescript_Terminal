@@ -1,281 +1,229 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "library_id": "c785698c-d91f-44d9-9e14-8a901f6edfbb",
   "kind": "special",
-  "revision": 1,
   "lang": "ZH",
-  "contents": [
-    {
-      "id": "76e186b6-0b39-5b8a-bcbf-a45ccd365c4e",
-      "text": "齿轮在血肉中咬合，都市的意志不容违逆。",
-      "title": "【 警告：异想体侵蚀 】",
-      "color": "#FF0000",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "20166380-fe36-537e-b0ba-9910545c11ca",
-      "text": "不要表现出你记住了这个旋律。",
-      "title": "【 观测日志：静默异常 】",
-      "color": "#7B0000",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "e523215f-4cdf-56e7-8f8b-e5422050af9a",
-      "text": "都是你的错,以实玛丽!!",
-      "title": "【 侦测到强烈愿望 】",
-      "color": "#FFFFFF",
-      "audio": "Ahab",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "63f78e8d-60e9-5ec9-a2dd-cccad5ffd77f",
-      "text": "罗盘依然在旋转，指向那个名字。",
-      "title": "【 观测日志：以实玛利 】",
-      "color": "#FF8200",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "6430a1a8-6f19-5af2-bbef-af1576046a6b",
-      "text": "哪怕是这种东西，也比漫无目的的航行要好吗？",
-      "title": "【 观测日志：以实玛利 】",
-      "color": "#FF8200",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "fc6ccf08-c419-5632-9717-cc8767283e57",
-      "text": "那个混蛋……肯定还活着。",
-      "title": "【 观测日志：以实玛利 】",
-      "color": "#FF8200",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "45cc04f2-8b11-59d6-b9b2-4cda56101432",
-      "text": "至...代行者:你的名字将会是里恩",
-      "title": "赫尔墨斯",
-      "color": "#00FFFF",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "5aba03eb-fca7-55a6-8cd8-9987154e0313",
-      "text": "至...里恩：每周三，去第七街区的旧书店,买下她拿起又放下的那本书。",
-      "title": "赫尔墨斯",
-      "color": "#00FFFF",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "c1e593c8-1257-537e-b60b-aecfc50225d4",
-      "text": "至...里恩：和她攀谈,回答她的问题。",
-      "title": "赫尔墨斯",
-      "color": "#00FFFF",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "c3a1ef5a-7422-538b-a552-e11986fde235",
-      "text": "至...里恩：每周日，与她共进晚餐,送她回家。",
-      "title": "赫尔墨斯",
-      "color": "#00FFFF",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "406700c5-a542-5f54-91ee-dfb28e75d4d3",
-      "text": "至...里恩：向她求婚",
-      "title": "赫尔墨斯",
-      "color": "#00FFFF",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "d86bbc3b-6b37-5bd9-bd6f-a2b19b76431d",
-      "text": "至...里恩：成为她的丈夫,组建家庭",
-      "title": "赫尔墨斯",
-      "color": "#00FFFF",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "ddd2f39e-6ade-58a2-ab30-a1779e9e733b",
-      "text": "至...里恩：每周买一束花,记住她喜欢的颜色。",
-      "title": "赫尔墨斯",
-      "color": "#00FFFF",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "cb10c393-765f-5e26-97f6-0b14fab546e3",
-      "text": "至...里恩：只要看着,什么都不要做。",
-      "title": "赫尔墨斯",
-      "color": "#00FFFF",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "608ed6f6-a4db-5ef2-84e2-e7679b37668b",
-      "text": "至...里恩：给孩子起名为良秀。",
-      "title": "赫尔墨斯",
-      "color": "#00FFFF",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "e0f73389-45d1-54b9-bb8c-1022e87e2e62",
-      "text": "浮士德知晓一切。",
-      "title": "【 观测日志：浮士德 】",
-      "color": "#FFC3CE",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "fc1b1c89-5b11-5631-9e0e-fd709ea4cd9c",
-      "text": "这条指令的逻辑，在浮士德的计算之中。",
-      "title": "【 观测日志：浮士德 】",
-      "color": "#FFC3CE",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    },
-    {
-      "id": "09651cfe-87c7-56f7-99ac-7bc0150906bd",
-      "text": "梅菲斯托费勒斯的引擎需要更多的傲慢。",
-      "title": "【 观测日志：浮士德 】",
-      "color": "#FFC3CE",
-      "audio": "default",
-      "apply_target": false,
-      "alert": true
-    }
-  ],
-  "pure_specials": [
+  "revision": 1,
+  "chains": [
     {
       "id": "bd87896b-6dbb-5ea1-86ee-3a8056f5e8d5",
-      "legacy_id": "ABN_01",
-      "content_id": "76e186b6-0b39-5b8a-bcbf-a45ccd365c4e",
-      "probability_bp": 50
+      "code": "ABN_01",
+      "name": "异想体侵蚀",
+      "first_bp": 50,
+      "increment_bp": 0,
+      "enabled": true,
+      "steps": [
+        {
+          "id": "76e186b6-0b39-5b8a-bcbf-a45ccd365c4e",
+          "text": "齿轮在血肉中咬合，都市的意志不容违逆。",
+          "title": "【 警告：异想体侵蚀 】",
+          "color": "#FF0000",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
+        }
+      ]
     },
     {
       "id": "ca546767-c784-5c3a-ab87-da9c2c3d1a10",
-      "legacy_id": "ABN_02",
-      "content_id": "20166380-fe36-537e-b0ba-9910545c11ca",
-      "probability_bp": 30
+      "code": "ABN_02",
+      "name": "静默异常",
+      "first_bp": 30,
+      "increment_bp": 0,
+      "enabled": true,
+      "steps": [
+        {
+          "id": "20166380-fe36-537e-b0ba-9910545c11ca",
+          "text": "不要表现出你记住了这个旋律。",
+          "title": "【 观测日志：静默异常 】",
+          "color": "#7B0000",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
+        }
+      ]
     },
     {
       "id": "65bef4b8-b021-5c18-8a1c-8d8f0e6687fc",
-      "legacy_id": "Ahab",
-      "content_id": "e523215f-4cdf-56e7-8f8b-e5422050af9a",
-      "probability_bp": 50
-    }
-  ],
-  "character_chains": [
-    {
-      "id": "3a71f28f-b0be-5d06-9d90-5512942143ee",
-      "legacy_id": "ishmael",
-      "name": "以实玛利",
-      "base_bp": 150,
-      "increment_bp": 500,
-      "max_bp": 1150,
+      "code": "Ahab",
+      "name": "亚哈",
+      "first_bp": 50,
+      "increment_bp": 0,
+      "enabled": true,
       "steps": [
         {
-          "id": "1e0ae8af-31a2-5042-a444-c83a600ce49d",
-          "content_id": "63f78e8d-60e9-5ec9-a2dd-cccad5ffd77f"
+          "id": "e523215f-4cdf-56e7-8f8b-e5422050af9a",
+          "text": "都是你的错,以实玛丽!!",
+          "title": "【 侦测到强烈愿望 】",
+          "color": "#FFFFFF",
+          "audio": "Ahab",
+          "apply_target": false,
+          "alert": true
+        }
+      ]
+    },
+    {
+      "id": "3a71f28f-b0be-5d06-9d90-5512942143ee",
+      "code": "ishmael",
+      "name": "以实玛利",
+      "first_bp": 150,
+      "increment_bp": 500,
+      "enabled": true,
+      "steps": [
+        {
+          "id": "63f78e8d-60e9-5ec9-a2dd-cccad5ffd77f",
+          "text": "罗盘依然在旋转，指向那个名字。",
+          "title": "【 观测日志：以实玛利 】",
+          "color": "#FF8200",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "00975f85-b080-5cc5-a179-6e46f3643c6f",
-          "content_id": "6430a1a8-6f19-5af2-bbef-af1576046a6b"
+          "id": "6430a1a8-6f19-5af2-bbef-af1576046a6b",
+          "text": "哪怕是这种东西，也比漫无目的的航行要好吗？",
+          "title": "【 观测日志：以实玛利 】",
+          "color": "#FF8200",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "db076cb7-5aab-5c0b-8ca9-52c5be421513",
-          "content_id": "fc6ccf08-c419-5632-9717-cc8767283e57"
+          "id": "fc6ccf08-c419-5632-9717-cc8767283e57",
+          "text": "那个混蛋……肯定还活着。",
+          "title": "【 观测日志：以实玛利 】",
+          "color": "#FF8200",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         }
       ]
     },
     {
       "id": "70ee9bd4-86ee-589e-a428-5ce4eb442888",
-      "legacy_id": "Rien",
+      "code": "Rien",
       "name": "里恩",
-      "base_bp": 150,
+      "first_bp": 150,
       "increment_bp": 500,
-      "max_bp": 4150,
+      "enabled": true,
       "steps": [
         {
-          "id": "7d24a1a5-2869-54b6-a680-191a13ebd23a",
-          "content_id": "45cc04f2-8b11-59d6-b9b2-4cda56101432"
+          "id": "45cc04f2-8b11-59d6-b9b2-4cda56101432",
+          "text": "至...代行者:你的名字将会是里恩",
+          "title": "赫尔墨斯",
+          "color": "#00FFFF",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "f4b382dc-8e10-5678-a445-7e4de7cae524",
-          "content_id": "5aba03eb-fca7-55a6-8cd8-9987154e0313"
+          "id": "5aba03eb-fca7-55a6-8cd8-9987154e0313",
+          "text": "至...里恩：每周三，去第七街区的旧书店,买下她拿起又放下的那本书。",
+          "title": "赫尔墨斯",
+          "color": "#00FFFF",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "699b3757-df09-5775-b537-d5fc3aed559b",
-          "content_id": "c1e593c8-1257-537e-b60b-aecfc50225d4"
+          "id": "c1e593c8-1257-537e-b60b-aecfc50225d4",
+          "text": "至...里恩：和她攀谈,回答她的问题。",
+          "title": "赫尔墨斯",
+          "color": "#00FFFF",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "5c35952b-e409-5559-8d8d-ee68434f80b6",
-          "content_id": "c3a1ef5a-7422-538b-a552-e11986fde235"
+          "id": "c3a1ef5a-7422-538b-a552-e11986fde235",
+          "text": "至...里恩：每周日，与她共进晚餐,送她回家。",
+          "title": "赫尔墨斯",
+          "color": "#00FFFF",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "8977915b-e118-55ab-98c1-aaf4a9833b0e",
-          "content_id": "406700c5-a542-5f54-91ee-dfb28e75d4d3"
+          "id": "406700c5-a542-5f54-91ee-dfb28e75d4d3",
+          "text": "至...里恩：向她求婚",
+          "title": "赫尔墨斯",
+          "color": "#00FFFF",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "ddd6f5de-e49c-5c10-a4e9-77bc564c9758",
-          "content_id": "d86bbc3b-6b37-5bd9-bd6f-a2b19b76431d"
+          "id": "d86bbc3b-6b37-5bd9-bd6f-a2b19b76431d",
+          "text": "至...里恩：成为她的丈夫,组建家庭",
+          "title": "赫尔墨斯",
+          "color": "#00FFFF",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "6162ca54-8ad7-5941-b78a-90dd91f17a04",
-          "content_id": "ddd2f39e-6ade-58a2-ab30-a1779e9e733b"
+          "id": "ddd2f39e-6ade-58a2-ab30-a1779e9e733b",
+          "text": "至...里恩：每周买一束花,记住她喜欢的颜色。",
+          "title": "赫尔墨斯",
+          "color": "#00FFFF",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "0985794b-3942-564d-b5fc-c20fd2febf3d",
-          "content_id": "cb10c393-765f-5e26-97f6-0b14fab546e3"
+          "id": "cb10c393-765f-5e26-97f6-0b14fab546e3",
+          "text": "至...里恩：只要看着,什么都不要做。",
+          "title": "赫尔墨斯",
+          "color": "#00FFFF",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "db9fb14a-edc4-5cea-953b-a392851b926e",
-          "content_id": "608ed6f6-a4db-5ef2-84e2-e7679b37668b"
+          "id": "608ed6f6-a4db-5ef2-84e2-e7679b37668b",
+          "text": "至...里恩：给孩子起名为良秀。",
+          "title": "赫尔墨斯",
+          "color": "#00FFFF",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         }
       ]
     },
     {
       "id": "1396986f-8324-5102-96c1-fd2d0eaec30c",
-      "legacy_id": "faust",
+      "code": "faust",
       "name": "浮士德",
-      "base_bp": 100,
+      "first_bp": 100,
       "increment_bp": 500,
-      "max_bp": 1100,
+      "enabled": true,
       "steps": [
         {
-          "id": "d620aae9-af54-51da-b341-7af185b5a402",
-          "content_id": "e0f73389-45d1-54b9-bb8c-1022e87e2e62"
+          "id": "e0f73389-45d1-54b9-bb8c-1022e87e2e62",
+          "text": "浮士德知晓一切。",
+          "title": "【 观测日志：浮士德 】",
+          "color": "#FFC3CE",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "e31db9c2-87e7-5b06-8bbf-811c514c5f55",
-          "content_id": "fc1b1c89-5b11-5631-9e0e-fd709ea4cd9c"
+          "id": "fc1b1c89-5b11-5631-9e0e-fd709ea4cd9c",
+          "text": "这条指令的逻辑，在浮士德的计算之中。",
+          "title": "【 观测日志：浮士德 】",
+          "color": "#FFC3CE",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         },
         {
-          "id": "03cc3cf1-821a-55fa-9de9-791edb958372",
-          "content_id": "09651cfe-87c7-56f7-99ac-7bc0150906bd"
+          "id": "09651cfe-87c7-56f7-99ac-7bc0150906bd",
+          "text": "梅菲斯托费勒斯的引擎需要更多的傲慢。",
+          "title": "【 观测日志：浮士德 】",
+          "color": "#FFC3CE",
+          "audio": "default",
+          "apply_target": false,
+          "alert": true
         }
       ]
     }

@@ -80,9 +80,12 @@ SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOp
         if (id.length() != strlen(request.special_id)) return SysOpResult::Error("OUT_OF_MEMORY");
         id.trim(); if (id.isEmpty()) return SysOpResult::Error("EMPTY_ID");
         if (request.strict_special) {
-            const auto status = sysSpecials.selectTarget(id, request.special_restart, snapshot, selection);
+            const PrescriptId *step_ptr = request.special_step_id.empty() ? nullptr : &request.special_step_id;
+            const auto status = sysSpecials.selectTarget(id, step_ptr, request.special_step_index,
+                                                         !request.special_restart, snapshot, selection);
             if (status == SysSpecialSelectStatus::NotFound) return SysOpResult::Error("NOT_FOUND", id);
-            if (status == SysSpecialSelectStatus::Completed) return SysOpResult::Error("STATE_CONFLICT", "chain_completed");
+            if (status == SysSpecialSelectStatus::StepNotFound) return SysOpResult::Error("NOT_FOUND", "step");
+            if (status == SysSpecialSelectStatus::EmptyChain) return SysOpResult::Error("EMPTY_CHAIN", id);
             if (status == SysSpecialSelectStatus::OutOfMemory) return SysOpResult::Error("OUT_OF_MEMORY");
             break;
         }

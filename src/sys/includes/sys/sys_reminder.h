@@ -15,6 +15,8 @@ struct PrescriptRequest
     SysPrescriptSource source = SysPrescriptSource::Content;
     PrescriptContentView content;
     const char *special_id = nullptr;
+    PrescriptId special_step_id;
+    int32_t special_step_index = -1;
     bool special_restart = true;
     bool strict_special = false;
 
@@ -32,6 +34,16 @@ struct PrescriptRequest
         request.source = SysPrescriptSource::Special;
         request.special_id = id;
         request.special_restart = restart;
+        request.strict_special = true;
+        return request;
+    }
+    static PrescriptRequest SpecialTarget(const char *id, const PrescriptId &step_id, int32_t step_index, bool use_continue) {
+        PrescriptRequest request;
+        request.source = SysPrescriptSource::Special;
+        request.special_id = id;
+        request.special_step_id = step_id;
+        request.special_step_index = step_index;
+        request.special_restart = !use_continue;
         request.strict_special = true;
         return request;
     }
