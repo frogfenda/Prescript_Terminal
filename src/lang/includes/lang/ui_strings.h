@@ -10,6 +10,8 @@ namespace UIStrings
     const char *BackItem(SystemLang_t lang);
     const char *MainMenuTitle(SystemLang_t lang);
     const char *MainMenuItem(SystemLang_t lang, int index);
+    const char *ViewportMenuTitle(SystemLang_t lang);
+    const char *ViewportMenuItem(SystemLang_t lang, int index);
     const char *CaduceusTitle(SystemLang_t lang);
     const char *CaduceusActionTestTitle(SystemLang_t lang);
     const char *CaduceusResourceLoading(SystemLang_t lang);

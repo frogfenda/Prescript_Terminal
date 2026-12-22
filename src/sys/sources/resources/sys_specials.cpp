@@ -59,13 +59,16 @@ namespace
         const size_t len = strlen(text);
         if (len < min_bytes || len > max_bytes)
             return false;
+        bool has_visible = false;
         for (size_t i = 0; i < len; ++i)
         {
             const uint8_t c = static_cast<uint8_t>(text[i]);
             if (c < 0x20 || c == 0x7F)
                 return false;
+            if (c != ' ')
+                has_visible = true;
         }
-        return true;
+        return min_bytes == 0 || has_visible;
     }
 
     bool MatchesChain(const SpecialChain &chain, const String &query)

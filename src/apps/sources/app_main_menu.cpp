@@ -1,5 +1,5 @@
 ﻿/*
-【模块职责】主菜单。把16个顶层功能入口映射到AppId跳转，包括指令、纺织机、日程、闹钟、TT2、番茄、硬币、双蛇杖、抽卡、档案、使用者、海、业力和设置。
+【模块职责】主菜单。把16个顶层功能入口映射到AppId跳转，包括指令、纺织机、日程、闹钟、TT2、番茄、硬币、双蛇杖、抽卡、档案、使用者、观测窗、业力和设置。
 【阅读提示】本文件注释按“对外接口说明在 .h、内部实现步骤在 .cpp”的原则补充；注释描述当前代码实际行为，不把未实现功能写成已实现。
 */
 // 文件：src/apps/app_main_menu.cpp
@@ -80,7 +80,7 @@ void onItemClicked(int index) override
         else if (index == 11)
             appManager.push(AppId::PrescriptTarget);
         else if (index == 12)
-            appManager.push(AppId::Sea);
+            appManager.push(AppId::Viewport);
         else if (index == 13)
             appManager.push(AppId::Karma);
         else if (index == 14)

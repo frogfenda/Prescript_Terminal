@@ -50,6 +50,9 @@ extern AppBase *appDeviceBinding;
 extern AppBase *appBlePairing;
 extern AppBase *appAlarmItem;
 extern AppBase *appScheduleItem;
+extern AppBase *appViewport;
+extern AppBase *appWhaleHeart;
+extern AppBase *appWutheringHeights;
 
 // 时间设置相关 App 在 app_time_setting.cpp 中定义。
 extern AppBase *appTimeSetting;
@@ -106,6 +109,9 @@ AppBase* AppRegistry_Get(AppId id)
         case AppId::BlePairing: return appBlePairing;
         case AppId::AlarmItem: return appAlarmItem;
         case AppId::ScheduleItem: return appScheduleItem;
+        case AppId::Viewport: return appViewport;
+        case AppId::WhaleHeart: return appWhaleHeart;
+        case AppId::WutheringHeights: return appWutheringHeights;
         default: return nullptr;
     }
 }
@@ -160,6 +166,9 @@ const char* AppRegistry_Name(AppId id)
         case AppId::BlePairing: return "BlePairing";
         case AppId::AlarmItem: return "AlarmItem";
         case AppId::ScheduleItem: return "ScheduleItem";
+        case AppId::Viewport: return "Viewport";
+        case AppId::WhaleHeart: return "WhaleHeart";
+        case AppId::WutheringHeights: return "WutheringHeights";
         default: return "Unknown";
     }
 }

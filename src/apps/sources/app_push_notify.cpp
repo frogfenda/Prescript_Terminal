@@ -659,6 +659,7 @@ static void Cmd_SpcChainSave(SysCmdCtx &ctx, const SysCmdArgs &args)
             return;
         }
         meta.name = name_val.as<const char *>();
+        meta.name.trim();
         has_name = true;
     }
 
@@ -675,6 +676,7 @@ static void Cmd_SpcChainSave(SysCmdCtx &ctx, const SysCmdArgs &args)
         else if (code_val.is<const char *>())
         {
             meta.code = code_val.as<const char *>();
+            meta.code.trim();
             has_code = true;
             clear_code = meta.code.length() == 0;
         }
