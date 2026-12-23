@@ -13,11 +13,13 @@
 
 #include <Arduino.h>
 #include <time.h>
+#include "sys/resources/sys_prescript.h"
 
 constexpr uint8_t SYS_MAILBOX_CAPACITY = 24;
 /** 两路各预留一半容量；旧版超出额度的私信保留到正常展示，不在升级时删信。 */
 constexpr uint8_t SYS_MAILBOX_CHANNEL_CAPACITY = SYS_MAILBOX_CAPACITY / 2;
-constexpr size_t SYS_MAILBOX_CONTENT_MAX = 384;
+constexpr size_t SYS_MAILBOX_CONTENT_MAX = 1024;
+constexpr size_t SYS_MAILBOX_TITLE_MAX = 64;
 
 /** 数值同时写入 NVS：0 为旧版私信，禁止调换。展示优先级不依赖枚举数值。 */
 enum class SysMailboxKind : uint8_t
@@ -37,12 +39,15 @@ struct SysMailboxIncomingMessage
     SysMailboxKind mailbox = SysMailboxKind::Private;
     uint64_t sequence = 0;
     SysMailboxMessageType type = SysMailboxMessageType::InstantText;
-    uint16_t font_color = 0x07FF;
+    uint16_t color = 0x07FF;
+    AudioAssetId audio = AudioAssetId::Invalid;
+    uint8_t flags = PRESCRIPT_APPLY_TARGET;
     int64_t trigger_epoch = 0;
     char message_id[37] = {};
     char sender_public_id[65] = {};
     char sender_alias[33] = {};
-    char content[SYS_MAILBOX_CONTENT_MAX + 1] = {};
+    char title[SYS_MAILBOX_TITLE_MAX + 1] = {};
+    char text[SYS_MAILBOX_CONTENT_MAX + 1] = {};
 };
 
 struct SysMailboxScheduledEvent

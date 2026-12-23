@@ -9,7 +9,11 @@
 #include "sys/app_base.h"
 #include "sys/app_manager.h"
 #include <math.h>
+#include <new>
 #include <time.h>
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+#include <esp_heap_caps.h>
+#endif
 #include "sys/sys_power.h"
 #include "ui/ui_hud.h"
 #include "ui/ui_theme.h"
@@ -66,14 +70,7 @@ protected:
     uint32_t menu_curve_last_tick = 0;
     uint32_t menu_sling_last_tick = 0;
 
-    struct WrappedMenuText
-    {
-        String lines[2];
-        int line_widths[2] = {0, 0};
-        uint8_t line_count = 0;
-        int width = 0;
-        int height = 0;
-    };
+    using WrappedMenuText = UIMenuTextLayout;
 
     static constexpr int MENU_LAYOUT_CACHE_MAX = 24;
 
@@ -90,7 +87,24 @@ protected:
 
     static MenuLayoutCacheEntry *sharedMenuLayoutCache()
     {
-        static MenuLayoutCacheEntry cache[MENU_LAYOUT_CACHE_MAX];
+        static MenuLayoutCacheEntry *cache = nullptr;
+        if (!cache)
+        {
+            void *storage = nullptr;
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+            storage = heap_caps_malloc_prefer(
+                sizeof(MenuLayoutCacheEntry) * MENU_LAYOUT_CACHE_MAX, 2,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+#else
+            storage = malloc(sizeof(MenuLayoutCacheEntry) * MENU_LAYOUT_CACHE_MAX);
+#endif
+            if (storage)
+            {
+                cache = static_cast<MenuLayoutCacheEntry *>(storage);
+                for (int i = 0; i < MENU_LAYOUT_CACHE_MAX; ++i)
+                    new (&cache[i]) MenuLayoutCacheEntry();
+            }
+        }
         return cache;
     }
 
@@ -242,13 +256,16 @@ protected:
     void clearMenuLayoutCache()
     {
         MenuLayoutCacheEntry *cache = sharedMenuLayoutCache();
-        for (int i = 0; i < MENU_LAYOUT_CACHE_MAX; ++i)
+        if (cache)
         {
-            cache[i].valid = false;
-            cache[i].compact_valid = false;
-            cache[i].wrapped_valid = false;
-            cache[i].max_width = 0;
-            cache[i].text = "";
+            for (int i = 0; i < MENU_LAYOUT_CACHE_MAX; ++i)
+            {
+                cache[i].valid = false;
+                cache[i].compact_valid = false;
+                cache[i].wrapped_valid = false;
+                cache[i].max_width = 0;
+                cache[i].text = "";
+            }
         }
         sharedMenuLayoutCacheRealCount() = -1;
         sharedMenuLayoutCacheTextMaxWidth() = -1;
@@ -269,9 +286,12 @@ protected:
     {
         if (index < 0 || index >= MENU_LAYOUT_CACHE_MAX)
             return nullptr;
+        MenuLayoutCacheEntry *cache = sharedMenuLayoutCache();
+        if (!cache)
+            return nullptr;
 
         const char *safe_text = text ? text : "";
-        MenuLayoutCacheEntry &entry = sharedMenuLayoutCache()[index];
+        MenuLayoutCacheEntry &entry = cache[index];
         if (!entry.valid || entry.max_width != max_width || !entry.text.equals(safe_text))
         {
             entry.valid = true;
@@ -620,16 +640,20 @@ public:
     {
         WrappedMenuText fallback;
         const WrappedMenuText *layout = getCachedWrappedMenuText(index, getItemText(index), max_width, fallback);
-        out = UIMenuTextLayout();
-        out.line_count = layout->line_count;
-        out.width = layout->width;
-        out.height = layout->height;
-        for (uint8_t i = 0; i < layout->line_count && i < 2; ++i)
-        {
-            out.lines[i] = layout->lines[i];
-            out.line_widths[i] = layout->line_widths[i];
-        }
+        out = *layout;
         return out.line_count > 0;
+    }
+    const UIMenuTextLayout *getMenuRenderLayoutCached(int index, int max_width) override
+    {
+        MenuLayoutCacheEntry *entry = findMenuLayoutCacheEntry(index, getItemText(index), max_width);
+        if (!entry)
+            return nullptr;
+        if (!entry->wrapped_valid)
+        {
+            buildWrappedMenuText(entry->text.c_str(), max_width, entry->wrapped);
+            entry->wrapped_valid = true;
+        }
+        return &entry->wrapped;
     }
     bool getMenuRenderItemEditParts(int index, const char **prefix, const char **anim_val, const char **suffix) override
     {

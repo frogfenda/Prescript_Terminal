@@ -28,6 +28,7 @@
 #include "hal/hal.h"
 #include "ui/ui_theme.h"
 #include "ui/ui_frame.h"
+#include <esp_heap_caps.h>
 
 static void Prescript_RegisterCommands();
 static void EmitLibChanged(const char *kind, SystemLang_t lang, const PrescriptId &library_id,
@@ -47,11 +48,31 @@ private:
     PrescriptId m_displayed_id, m_delete_id;
 
     // 大屏下每行可容纳更多字符，因此单行缓存从 128 增加到 192。
-    // MAX_LINES 用于限制极长指令的换行缓存，避免单条指令占用过多 RAM。
+    // 按需在进入档案页时分配到 PSRAM、退出即释放，避免常驻 7.6 KiB 内部 DRAM。
     static const int MAX_LINES = 40;
     static const int LINE_BUF_LEN = 192;
-    char m_lines[MAX_LINES][LINE_BUF_LEN];
+    char (*m_lines)[LINE_BUF_LEN] = nullptr;
     int m_actual_lines = 0;
+
+    bool ensureLineBuffer()
+    {
+        if (m_lines)
+            return true;
+        m_lines = reinterpret_cast<char (*)[LINE_BUF_LEN]>(
+            heap_caps_calloc_prefer(MAX_LINES, LINE_BUF_LEN, 2,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+        return m_lines != nullptr;
+    }
+
+    void releaseLineBuffer()
+    {
+        if (m_lines)
+        {
+            heap_caps_free(m_lines);
+            m_lines = nullptr;
+        }
+        m_actual_lines = 0;
+    }
 
     int get_utf8_char_len(char c)
     {
@@ -95,7 +116,7 @@ private:
 
     void pushFormattedLine(const String& line)
     {
-        if (m_actual_lines >= MAX_LINES)
+        if (!m_lines || m_actual_lines >= MAX_LINES)
             return;
 
         String safe = line;
@@ -116,7 +137,7 @@ private:
         m_actual_lines = 0;
         m_displayed_id = PrescriptId{};
 
-        if (count() == 0)
+        if (count() == 0 || !ensureLineBuffer())
             return;
 
         // 远端删除会改变数量/下标；只同步借用当前记录，确认删除始终使用进入确认时的UUID。
@@ -236,7 +257,7 @@ private:
         for (int i = 0; i < draw_count; i++)
         {
             int line_idx = m_scroll_offset + i;
-            if (line_idx < m_actual_lines)
+            if (m_lines && line_idx < m_actual_lines)
             {
                 int line_w = HAL_Get_Text_Width(m_lines[line_idx]);
                 int x = (sw - line_w) / 2;
@@ -409,7 +430,10 @@ public:
         appManager.popApp();
     }
 
-    void onDestroy() override {}
+    void onDestroy() override
+    {
+        releaseLineBuffer();
+    }
 
     void onSystemInit() override
     {

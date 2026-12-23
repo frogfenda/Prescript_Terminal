@@ -4,12 +4,14 @@
 #include "sys/sys_config.h"
 #include "bsp/bsp_audio_i2s.h"
 
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <math.h>
+#include <new>
 #include <string.h>
 
 SysAudio sysAudio;
@@ -114,8 +116,44 @@ SemaphoreHandle_t g_pcmSlotSemaphore = nullptr;
 EventGroupHandle_t g_audioEvents = nullptr;
 TaskHandle_t g_audioTask = nullptr;
 
-AssetEntry g_assets[(size_t)AudioAssetId::Count];
+// 音频资产元数据表（约 2.4 KiB）只在任务上下文访问，惰性放进 PSRAM 释放内部 DRAM 与 Flash(.data)。
+AssetEntry *g_assets = nullptr;
 portMUX_TYPE g_assetMux = portMUX_INITIALIZER_UNLOCKED;
+
+AssetEntry *ensureAssetsStorage()
+{
+    AssetEntry *current = __atomic_load_n(&g_assets, __ATOMIC_ACQUIRE);
+    if (current)
+        return current;
+
+    void *mem = heap_caps_calloc_prefer(
+        (size_t)AudioAssetId::Count, sizeof(AssetEntry), 2,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+    if (!mem)
+        return nullptr;
+
+    AssetEntry *allocated = static_cast<AssetEntry *>(mem);
+    for (size_t i = 0; i < (size_t)AudioAssetId::Count; ++i)
+        new (&allocated[i]) AssetEntry();
+
+    AssetEntry *published = nullptr;
+    portENTER_CRITICAL(&g_assetMux);
+    if (g_assets == nullptr)
+    {
+        __atomic_store_n(&g_assets, allocated, __ATOMIC_RELEASE);
+        published = allocated;
+        allocated = nullptr;
+    }
+    else
+    {
+        published = g_assets;
+    }
+    portEXIT_CRITICAL(&g_assetMux);
+
+    if (allocated)
+        heap_caps_free(allocated);
+    return published;
+}
 portMUX_TYPE g_handleMux = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE g_playingHandleMux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t g_nextHandle = 1;
@@ -634,10 +672,14 @@ bool copyAsset(AudioAssetId id, AudioClip &outClip)
     if (index == 0 || index >= (size_t)AudioAssetId::Count)
         return false;
 
+    AssetEntry *assets = ensureAssetsStorage();
+    if (!assets)
+        return false;
+
     portENTER_CRITICAL(&g_assetMux);
-    bool found = g_assets[index].registered;
+    bool found = assets[index].registered;
     if (found)
-        outClip = g_assets[index].clip;
+        outClip = assets[index].clip;
     portEXIT_CRITICAL(&g_assetMux);
     return found;
 }
@@ -647,13 +689,17 @@ bool copyAsset(const char *binding, AudioClip &outClip)
     if (!binding || binding[0] == '\0')
         return false;
 
+    AssetEntry *assets = ensureAssetsStorage();
+    if (!assets)
+        return false;
+
     for (size_t i = 1; i < (size_t)AudioAssetId::Count; ++i)
     {
-        char entryBinding[sizeof(g_assets[i].binding)];
+        char entryBinding[sizeof(AssetEntry::binding)];
         portENTER_CRITICAL(&g_assetMux);
-        bool registered = g_assets[i].registered;
-        memcpy(entryBinding, g_assets[i].binding, sizeof(entryBinding));
-        AudioClip clip = g_assets[i].clip;
+        bool registered = assets[i].registered;
+        memcpy(entryBinding, assets[i].binding, sizeof(entryBinding));
+        AudioClip clip = assets[i].clip;
         portEXIT_CRITICAL(&g_assetMux);
 
         if (registered && entryBinding[0] != '\0' && strcmp(entryBinding, binding) == 0)
@@ -704,18 +750,22 @@ bool SysAudio::registerAsset(AudioAssetId id, const char *binding, const AudioCl
     size_t index = (size_t)id;
     if (index == 0 || index >= (size_t)AudioAssetId::Count || !validClip(clip))
         return false;
-    if (binding && strnlen(binding, sizeof(g_assets[index].binding)) >= sizeof(g_assets[index].binding))
+    if (binding && strnlen(binding, sizeof(AssetEntry::binding)) >= sizeof(AssetEntry::binding))
+        return false;
+
+    AssetEntry *assets = ensureAssetsStorage();
+    if (!assets)
         return false;
 
     portENTER_CRITICAL(&g_assetMux);
-    g_assets[index].registered = true;
-    g_assets[index].binding[0] = '\0';
+    assets[index].registered = true;
+    assets[index].binding[0] = '\0';
     if (binding)
     {
-        strncpy(g_assets[index].binding, binding, sizeof(g_assets[index].binding) - 1U);
-        g_assets[index].binding[sizeof(g_assets[index].binding) - 1U] = '\0';
+        strncpy(assets[index].binding, binding, sizeof(assets[index].binding) - 1U);
+        assets[index].binding[sizeof(assets[index].binding) - 1U] = '\0';
     }
-    g_assets[index].clip = clip;
+    assets[index].clip = clip;
     portEXIT_CRITICAL(&g_assetMux);
     return true;
 }
@@ -726,12 +776,16 @@ bool SysAudio::unregisterAsset(AudioAssetId id)
     if (index == 0 || index >= (size_t)AudioAssetId::Count)
         return false;
 
+    AssetEntry *assets = ensureAssetsStorage();
+    if (!assets)
+        return false;
+
     /*
      * 注册表只保存PCM只读视图，不拥有内存。资源域会在本函数返回后释放PCM，
      * 因此调用方必须事先通过stopAndWait确认后台Voice已经清除自己的视图副本。
      */
     portENTER_CRITICAL(&g_assetMux);
-    g_assets[index] = AssetEntry{};
+    assets[index] = AssetEntry{};
     portEXIT_CRITICAL(&g_assetMux);
     return true;
 }

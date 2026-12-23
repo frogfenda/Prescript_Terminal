@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <esp_heap_caps.h>
 #include <Preferences.h>
 
 #include "bsp/bsp_flash_w25n01.h"
@@ -47,13 +48,26 @@ namespace
         HAL::NandFtl::PHYSICAL_BLOCK_COUNT,
     };
     dhara_map s_map = {};
-    alignas(4) uint8_t s_map_page_buffer[BSP::W25n01::PAGE_DATA_SIZE] = {};
-    alignas(4) uint8_t s_io_page_buffer[BSP::W25n01::PAGE_DATA_SIZE] = {};
-    bool s_bad_blocks[HAL::NandFtl::PHYSICAL_BLOCK_COUNT] = {};
+    // Dhara 页缓冲与 IO 暂存（合计 4 KiB）由纯 CPU 通过 Arduino SPI FIFO 读写，不参与 DMA，放进 PSRAM 释放内部 DRAM。
+    uint8_t *s_map_page_buffer = nullptr;
+    uint8_t *s_io_page_buffer = nullptr;
+    // 坏块表压缩为紧凑位图（125 B 替代原 1000 B bool 数组）。
+    uint8_t s_bad_blocks_bitmap[BAD_BLOCK_BITMAP_BYTES] = {};
     bool s_ready = false;
     bool s_has_persistent_map = false;
     bool s_array_unprotected = false;
     dhara_error_t s_last_error = DHARA_E_NONE;
+
+    bool EnsurePageBuffers()
+    {
+        if (!s_map_page_buffer)
+            s_map_page_buffer = static_cast<uint8_t *>(heap_caps_malloc_prefer(
+                BSP::W25n01::PAGE_DATA_SIZE, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+        if (!s_io_page_buffer)
+            s_io_page_buffer = static_cast<uint8_t *>(heap_caps_malloc_prefer(
+                BSP::W25n01::PAGE_DATA_SIZE, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+        return s_map_page_buffer != nullptr && s_io_page_buffer != nullptr;
+    }
 
     uint16_t PhysicalBlock(dhara_block_t virtualBlock);
 
@@ -134,7 +148,7 @@ namespace
         {
             if (!BadBlockBitIsSet(record.bitmap, block))
                 continue;
-            s_bad_blocks[block] = true;
+            SetBadBlockBit(s_bad_blocks_bitmap, block);
             ++restored;
         }
         if (restored > 0)
@@ -153,11 +167,7 @@ namespace
         record.firstBlock = HAL::NandFtl::PHYSICAL_FIRST_BLOCK;
         record.blockCount = HAL::NandFtl::PHYSICAL_BLOCK_COUNT;
         record.bitmapBytes = BAD_BLOCK_BITMAP_BYTES;
-        for (uint16_t block = 0; block < HAL::NandFtl::PHYSICAL_BLOCK_COUNT; ++block)
-        {
-            if (s_bad_blocks[block])
-                SetBadBlockBit(record.bitmap, block);
-        }
+        memcpy(record.bitmap, s_bad_blocks_bitmap, BAD_BLOCK_BITMAP_BYTES);
         record.crc32 = RecordCrc32(record);
 
         Preferences preferences;
@@ -170,9 +180,9 @@ namespace
 
     void MarkRuntimeBadBlock(uint16_t block)
     {
-        if (block >= HAL::NandFtl::PHYSICAL_BLOCK_COUNT || s_bad_blocks[block])
+        if (block >= HAL::NandFtl::PHYSICAL_BLOCK_COUNT || BadBlockBitIsSet(s_bad_blocks_bitmap, block))
             return;
-        s_bad_blocks[block] = true;
+        SetBadBlockBit(s_bad_blocks_bitmap, block);
         if (!PersistBadBlocks())
             Serial.printf("[NAND-FTL] 物理块%u已在本次运行隔离，但坏块NVS写入失败；重启前请停止继续写入。\n",
                           static_cast<unsigned int>(PhysicalBlock(block)));
@@ -212,15 +222,15 @@ namespace
 
     bool ScanSpareBadBlockMarkers()
     {
-        memset(s_bad_blocks, 0, sizeof(s_bad_blocks));
+        memset(s_bad_blocks_bitmap, 0, sizeof(s_bad_blocks_bitmap));
         bool persistent_record_found = false;
         if (!LoadPersistentBadBlocks(&persistent_record_found))
             return false;
         if (persistent_record_found)
         {
             uint16_t bad_count = 0;
-            for (bool bad : s_bad_blocks)
-                bad_count += bad ? 1U : 0U;
+            for (uint16_t block = 0; block < HAL::NandFtl::PHYSICAL_BLOCK_COUNT; ++block)
+                bad_count += BadBlockBitIsSet(s_bad_blocks_bitmap, block) ? 1U : 0U;
             Serial.printf("[NAND-FTL] 已使用持久化坏块表：物理块=%u～%u，坏块=%u；跳过全区备用标记扫描。\n",
                           static_cast<unsigned int>(HAL::NandFtl::PHYSICAL_FIRST_BLOCK),
                           static_cast<unsigned int>(HAL::NandFtl::PHYSICAL_LAST_BLOCK),
@@ -240,14 +250,15 @@ namespace
                 Serial.printf("[NAND-FTL] 读取物理块%u坏块标记失败，已按坏块隔离：错误=%s。\n",
                               static_cast<unsigned int>(PhysicalBlock(index)),
                               BSP::W25n01::ErrorName(BSP::W25n01::LastError()));
-                s_bad_blocks[index] = true;
+                SetBadBlockBit(s_bad_blocks_bitmap, index);
                 ++bad_count;
                 continue;
             }
 
             // 芯片用过以后主区Byte0可以是任意用户数据；运行期只能继续信任备用区标记。
-            s_bad_blocks[index] = s_bad_blocks[index] || markers[1] != 0xFF || markers[2] != 0xFF;
-            if (s_bad_blocks[index])
+            if (markers[1] != 0xFF || markers[2] != 0xFF)
+                SetBadBlockBit(s_bad_blocks_bitmap, index);
+            if (BadBlockBitIsSet(s_bad_blocks_bitmap, index))
             {
                 ++bad_count;
                 Serial.printf("[NAND-FTL] 物理块%u备用区存在坏块标记，已从映射中排除。\n",
@@ -269,7 +280,7 @@ namespace
     void InitEmptyMapObject()
     {
         memset(&s_map, 0, sizeof(s_map));
-        memset(s_map_page_buffer, 0xFF, sizeof(s_map_page_buffer));
+        memset(s_map_page_buffer, 0xFF, BSP::W25n01::PAGE_DATA_SIZE);
         dhara_map_init(&s_map, &s_nand, s_map_page_buffer, GC_RATIO);
         s_last_error = DHARA_E_NONE;
     }
@@ -279,14 +290,14 @@ extern "C" int dhara_nand_is_bad(const struct dhara_nand *, dhara_block_t block)
 {
     if (block >= HAL::NandFtl::PHYSICAL_BLOCK_COUNT)
         return 1;
-    return s_bad_blocks[block] ? 1 : 0;
+    return BadBlockBitIsSet(s_bad_blocks_bitmap, static_cast<uint16_t>(block)) ? 1 : 0;
 }
 
 extern "C" void dhara_nand_mark_bad(const struct dhara_nand *, dhara_block_t block)
 {
     if (block >= HAL::NandFtl::PHYSICAL_BLOCK_COUNT)
         return;
-    const bool already_bad = s_bad_blocks[block];
+    const bool already_bad = BadBlockBitIsSet(s_bad_blocks_bitmap, static_cast<uint16_t>(block));
     MarkRuntimeBadBlock(static_cast<uint16_t>(block));
     Serial.printf("[NAND-FTL] Dhara已隔离运行期坏块：虚拟块=%lu，物理块=%u，NVS=%s。\n",
                   static_cast<unsigned long>(block),
@@ -298,7 +309,8 @@ extern "C" int dhara_nand_erase(const struct dhara_nand *,
                                  dhara_block_t block,
                                  dhara_error_t *error)
 {
-    if (block >= HAL::NandFtl::PHYSICAL_BLOCK_COUNT || s_bad_blocks[block] ||
+    if (block >= HAL::NandFtl::PHYSICAL_BLOCK_COUNT ||
+        BadBlockBitIsSet(s_bad_blocks_bitmap, static_cast<uint16_t>(block)) ||
         !EnsureArrayWritable() ||
         !BSP::W25n01::EraseBlock(PhysicalBlock(block)))
     {
@@ -326,16 +338,17 @@ extern "C" int dhara_nand_prog(const struct dhara_nand *,
 
 extern "C" int dhara_nand_is_free(const struct dhara_nand *, dhara_page_t page)
 {
-    if (page >= static_cast<dhara_page_t>(HAL::NandFtl::PHYSICAL_BLOCK_COUNT) *
+    if (!s_io_page_buffer ||
+        page >= static_cast<dhara_page_t>(HAL::NandFtl::PHYSICAL_BLOCK_COUNT) *
                     BSP::W25n01::PAGES_PER_BLOCK)
         return 0;
     BSP::W25n01::EccStatus ecc = BSP::W25n01::EccStatus::Unknown;
     if (!BSP::W25n01::ReadPage(PhysicalPage(page), 0, s_io_page_buffer,
-                               sizeof(s_io_page_buffer), &ecc))
+                               BSP::W25n01::PAGE_DATA_SIZE, &ecc))
         return 0;
-    for (uint8_t value : s_io_page_buffer)
+    for (size_t i = 0; i < BSP::W25n01::PAGE_DATA_SIZE; ++i)
     {
-        if (value != 0xFF)
+        if (s_io_page_buffer[i] != 0xFF)
             return 0;
     }
     return 1;
@@ -370,7 +383,12 @@ extern "C" int dhara_nand_copy(const struct dhara_nand *nand,
                                 dhara_page_t destination,
                                 dhara_error_t *error)
 {
-    if (dhara_nand_read(nand, source, 0, sizeof(s_io_page_buffer), s_io_page_buffer, error) < 0)
+    if (!s_io_page_buffer)
+    {
+        SetDharaError(error, DHARA_E_BAD_BLOCK);
+        return -1;
+    }
+    if (dhara_nand_read(nand, source, 0, BSP::W25n01::PAGE_DATA_SIZE, s_io_page_buffer, error) < 0)
         return -1;
     return dhara_nand_prog(nand, destination, s_io_page_buffer, error);
 }
@@ -384,6 +402,11 @@ namespace HAL::NandFtl
         s_array_unprotected = false;
         s_last_error = DHARA_E_NONE;
 
+        if (!EnsurePageBuffers())
+        {
+            Serial.println("[NAND-FTL] 页缓冲分配失败，无法启动映射。");
+            return ResumeResult::Failed;
+        }
         if (!BSP::W25n01::Begin())
         {
             Serial.printf("[NAND-FTL] NAND初始化失败：错误=%s。\n",

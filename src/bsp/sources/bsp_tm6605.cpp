@@ -1,4 +1,5 @@
 #include "bsp/bsp_tm6605.h"
+#include "bsp/bsp_board.h"
 #include "bsp/bsp_pins.h"
 
 namespace
@@ -61,6 +62,8 @@ namespace
     {
         if (!s_wire || address == 0)
             return false;
+        if (s_wire == &Wire1)
+            return BSP::Board::Wire1Probe(address);
 
         s_wire->beginTransmission(address);
         return s_wire->endTransmission() == 0;
@@ -87,10 +90,7 @@ namespace BSP::Tm6605
         s_next_ready_ms = 0;
 
         if (s_wire == &Wire1)
-        {
-            s_wire->begin(Pins::I2C_SDA, Pins::I2C_SCL);
-            s_wire->setTimeOut(20);
-        }
+            BSP::Board::EnsureWire1();
 
         s_ready = Ack(s_address);
         if (s_ready)
@@ -191,6 +191,14 @@ namespace BSP::Tm6605
     {
         if (!s_wire || s_address == 0)
             return false;
+
+        if (s_wire == &Wire1)
+        {
+            s_ready = BSP::Board::Wire1WriteRegs(s_address, reg, &value, 1);
+            if (!s_ready)
+                Serial.printf("[BSP][TM6605] write failed: reg=0x%02X value=0x%02X.\n", reg, value);
+            return s_ready;
+        }
 
         s_wire->beginTransmission(s_address);
         s_wire->write(reg);

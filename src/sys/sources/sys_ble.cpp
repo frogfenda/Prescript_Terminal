@@ -16,6 +16,7 @@
 #include "sys/sys_config.h"
 #include "sys/sys_command_registry.h"
 #include "sys/sys_device_identity.h"
+#include "sys/sys_psram_json.h"
 #include <ArduinoJson.h>
 #define SYS_BLE_NATIVE_SECURITY 1
 #endif
@@ -63,13 +64,15 @@ namespace
     }
 
 #if defined(SYS_BLE_NATIVE_SECURITY)
-    bool PairingActive()
+    bool PairingActive(bool *just_expired = nullptr)
     {
         if (s_pairing_mode && s_pairing_deadline != 0 &&
             static_cast<int32_t>(millis() - s_pairing_deadline) >= 0)
         {
             s_pairing_mode = false;
             s_pairing_deadline = 0;
+            if (just_expired)
+                *just_expired = true;
             Serial.println("[蓝牙] 配对窗口已超时关闭。");
         }
         return s_pairing_mode;
@@ -110,7 +113,7 @@ namespace
     {
         if (s_info_char == nullptr)
             return;
-        JsonDocument document;
+        JsonDocument document(SysPsramJsonAllocator::Instance());
         FillPublicInfo(document);
         String json;
         serializeJson(document, json);
@@ -378,12 +381,15 @@ namespace
         while (true)
         {
 #if defined(SYS_BLE_NATIVE_SECURITY)
-            if (millis() - last_info_refresh >= 1000)
+            // 仅在配对窗口开启期间低频检测超时，并在真正超时关闭时刷新公开特征；
+            // 常态下不再每秒构造 JSON/String 和触发无效 Notify，避免周期性堆抖动。
+            if (s_pairing_mode && millis() - last_info_refresh >= 500)
             {
                 last_info_refresh = millis();
-                // 配对窗口会自然超时；周期刷新公开特征，避免手机读到过期状态。
-                PairingActive();
-                UpdatePublicInfo();
+                bool expired = false;
+                (void)PairingActive(&expired);
+                if (expired)
+                    UpdatePublicInfo();
             }
 #endif
             bool sent = false;
@@ -541,7 +547,7 @@ bool SysBLE_SetDeviceName(const String &name)
 // ===== 【蓝牙命令区】安全状态、名称和配对 =====
 static void Cmd_BleInfo(SysCmdCtx &ctx, const SysCmdArgs &)
 {
-    JsonDocument document;
+    JsonDocument document(SysPsramJsonAllocator::Instance());
     FillPublicInfo(document);
     ctx.data(document);
     ctx.ok("OK");
@@ -549,7 +555,7 @@ static void Cmd_BleInfo(SysCmdCtx &ctx, const SysCmdArgs &)
 
 static void Cmd_BleStatus(SysCmdCtx &ctx, const SysCmdArgs &)
 {
-    JsonDocument document;
+    JsonDocument document(SysPsramJsonAllocator::Instance());
     document["secure"] = SysBLE_IsSecure();
     document["pairing_mode"] = SysBLE_IsPairingMode();
     document["remaining_ms"] = SysBLE_PairingRemainingMs();

@@ -17,6 +17,8 @@ namespace
 {
     static constexpr uint32_t POLL_INTERVAL_US = 10000; // MMC5603NJ连续测量100Hz。
     static constexpr uint32_t RECOVERY_INTERVAL_MS = 5000;
+    static constexpr uint32_t RECOVERY_MAX_INTERVAL_MS = 30000;
+    static constexpr uint32_t STABLE_ONLINE_RESET_MS = 3000;
     static constexpr uint32_t DIAGNOSTIC_INTERVAL_MS = 500;
     static constexpr uint32_t CALIBRATION_CAPACITY = 1200;
     // schema 3切换到MMC5603NJ的20位量纲，并强制校验传感器型号，旧QMC校准不可复用。
@@ -34,6 +36,8 @@ namespace
     bool s_diagnostic_logging = false;
     uint32_t s_next_poll_us = 0;
     uint32_t s_next_recovery_ms = 0;
+    uint32_t s_recovery_backoff_ms = RECOVERY_INTERVAL_MS;
+    uint32_t s_last_recovered_ms = 0;
     uint32_t s_last_diagnostic_ms = 0;
     float s_previous_field_strength_uT = 0.0f;
     SysMagSample s_latest;
@@ -302,9 +306,13 @@ namespace
         if (!ok)
             ok = BSP::Mmc5603::Begin(Wire1, 0, RuntimeConfig());
         if (!ok)
+        {
+            s_recovery_backoff_ms = min(s_recovery_backoff_ms * 2U, RECOVERY_MAX_INTERVAL_MS);
             return false;
+        }
 
         s_available = true;
+        s_last_recovered_ms = millis();
         s_previous_field_strength_uT = 0.0f;
         ScheduleNextPoll();
         Serial.printf("[地磁] MMC5603NJ通信已恢复：地址=0x%02X。\n", BSP::Mmc5603::Address());
@@ -313,14 +321,20 @@ namespace
 
     void MarkOffline()
     {
+        const uint32_t now_ms = millis();
         if (s_available)
         {
             Serial.printf("[地磁-警告] MMC5603NJ采样失败，稍后恢复：%s(%u)。\n",
                           BSP::Mmc5603::ErrorName(BSP::Mmc5603::LastError()),
                           static_cast<unsigned>(BSP::Mmc5603::LastError()));
+            // 若刚恢复不到 3 秒即再次掉线，说明总线或器件持续抖动，按指数退避到 30 秒，避免反复阻塞主循环。
+            if (s_last_recovered_ms != 0 && (now_ms - s_last_recovered_ms) < STABLE_ONLINE_RESET_MS)
+                s_recovery_backoff_ms = min(s_recovery_backoff_ms * 2U, RECOVERY_MAX_INTERVAL_MS);
+            else
+                s_recovery_backoff_ms = RECOVERY_INTERVAL_MS;
         }
         s_available = false;
-        s_next_recovery_ms = millis() + RECOVERY_INTERVAL_MS;
+        s_next_recovery_ms = now_ms + s_recovery_backoff_ms;
     }
 }
 
@@ -333,6 +347,8 @@ bool SysMag_Init()
     s_latest = {};
     s_next_poll_us = 0;
     s_next_recovery_ms = 0;
+    s_recovery_backoff_ms = RECOVERY_INTERVAL_MS;
+    s_last_recovered_ms = 0;
     s_previous_field_strength_uT = 0.0f;
     FreeCalibrationBuffer();
     LoadCalibration();
@@ -342,11 +358,12 @@ bool SysMag_Init()
         Serial.printf("[地磁-警告] MMC5603NJ初始化失败，地磁功能暂不可用：%s(%u)。\n",
                       BSP::Mmc5603::ErrorName(BSP::Mmc5603::LastError()),
                       static_cast<unsigned>(BSP::Mmc5603::LastError()));
-        s_next_recovery_ms = millis() + RECOVERY_INTERVAL_MS;
+        s_next_recovery_ms = millis() + s_recovery_backoff_ms;
         return false;
     }
 
     s_available = true;
+    s_last_recovered_ms = millis();
     ScheduleNextPoll();
     Serial.printf("[地磁] %s已初始化：地址=0x%02X，连续100Hz，带宽3.5ms，自动置位/复位；轴映射=%s。\n",
                   BSP::Mmc5603::TypeName(), BSP::Mmc5603::Address(),
@@ -363,8 +380,8 @@ bool SysMag_Update()
         const uint32_t now = millis();
         if (static_cast<int32_t>(now - s_next_recovery_ms) < 0)
             return false;
-        s_next_recovery_ms = now + RECOVERY_INTERVAL_MS;
-        RecoverSensor();
+        if (!RecoverSensor())
+            s_next_recovery_ms = millis() + s_recovery_backoff_ms;
         return false;
     }
 
@@ -564,6 +581,7 @@ bool SysMag_Wakeup()
     s_sleeping = false;
     if (!s_available)
     {
+        s_recovery_backoff_ms = RECOVERY_INTERVAL_MS;
         s_next_recovery_ms = millis();
         return false;
     }

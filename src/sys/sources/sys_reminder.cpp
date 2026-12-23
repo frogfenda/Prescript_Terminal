@@ -6,6 +6,8 @@
 #include "sys/app_manager.h"
 #include "sys/sys_constants.h"
 #include "sys/resources/sys_specials.h"
+#include <esp_heap_caps.h>
+#include <new>
 
 namespace
 {
@@ -19,10 +21,26 @@ namespace
         SysClockReminderSource source = SysClockReminderSource::None;
         uint64_t event_id = 0;
     };
-    PendingReminder s_pending[MAX_PENDING_REMINDERS];
+    // 28 槽提醒队列约 1.8 KiB，仅在 Core 1 主循环访问，惰性放入 PSRAM 释放内部 DRAM 与 Flash(.data)。
+    PendingReminder *s_pending = nullptr;
     size_t s_head = 0, s_count = 0;
     bool s_queueFullReported = false;
     PrescriptContent s_presented;
+
+    PendingReminder *EnsurePendingStorage()
+    {
+        if (s_pending)
+            return s_pending;
+        void *mem = heap_caps_malloc_prefer(
+            sizeof(PendingReminder) * MAX_PENDING_REMINDERS, 2,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+        if (!mem)
+            return nullptr;
+        s_pending = static_cast<PendingReminder *>(mem);
+        for (size_t i = 0; i < MAX_PENDING_REMINDERS; ++i)
+            new (&s_pending[i]) PendingReminder();
+        return s_pending;
+    }
 
     // 导航和邮件确认共用一个出口；内容已取得完整所有权后才进入页面。
     void Deliver(PrescriptContent &&snapshot, SysReminderPresentation presentation,
@@ -48,7 +66,7 @@ SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOp
     if (request.source != SysPrescriptSource::Content && request.source != SysPrescriptSource::Random &&
         request.source != SysPrescriptSource::Special) return SysOpResult::Error("INVALID_SOURCE");
 
-    if (options.event_id)
+    if (options.event_id && s_pending)
         for (size_t i = 0; i < s_count; ++i) {
             const auto &item = s_pending[(s_head + i) % MAX_PENDING_REMINDERS];
             if (item.source == options.source && item.event_id == options.event_id) {
@@ -56,6 +74,8 @@ SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOp
                 return SysOpResult::Ok("QUEUED");
             }
         }
+    if (options.delivery == SysReminderDelivery::Queue && !EnsurePendingStorage())
+        return SysOpResult::Error("OUT_OF_MEMORY");
     if (options.delivery == SysReminderDelivery::Queue && s_count >= MAX_PENDING_REMINDERS) {
         // 满队列的来源可在主循环重试；不复制、不抽取、不推进，也不逐帧刷日志。
         if (!s_queueFullReported) Serial.println("[提醒-警告] 提醒队列已满，本次到期提醒无法入队。");
@@ -116,7 +136,7 @@ SysOpResult SysReminder_Submit(const PrescriptRequest &request, const DeliveryOp
 
 void SysReminder_CancelClock(SysClockReminderSource source)
 {
-    if (source == SysClockReminderSource::None) return;
+    if (source == SysClockReminderSource::None || !s_pending || s_count == 0) return;
     size_t kept = 0;
     // 按环形队列的逻辑顺序压缩，保留其它来源的FIFO和邮箱确认信息。
     for (size_t read = 0; read < s_count; ++read) {
@@ -131,7 +151,7 @@ void SysReminder_CancelClock(SysClockReminderSource source)
 
 void SysReminder_Update()
 {
-    if (!s_count || appManager.isCurrent(AppId::PushNotify) || appManager.isCurrent(AppId::Prescript)) return;
+    if (!s_count || !s_pending || appManager.isCurrent(AppId::PushNotify) || appManager.isCurrent(AppId::Prescript)) return;
     PendingReminder item = std::move(s_pending[s_head]); s_pending[s_head] = PendingReminder{};
     s_head = (s_head + 1) % MAX_PENDING_REMINDERS; --s_count; s_queueFullReported = false;
     Deliver(std::move(item.snapshot), item.presentation, item.mailbox_sequence, item.mailbox);

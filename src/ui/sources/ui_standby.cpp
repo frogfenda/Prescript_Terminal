@@ -5,6 +5,7 @@
 #include "ui/ui_standby.h"
 
 #include <LittleFS.h>
+#include <esp_heap_caps.h>
 
 #include "hal/hal.h"
 #include "sys/sys_constants.h"
@@ -37,15 +38,22 @@ void UI_DrawStandbyImage()
         return;
     }
 
-    // 逐行复制文件原始字节，保持 standby.bin 的既有 RGB565 字节序，
-    // 同时避免 UI 直接接触 TFT Sprite 对象或申请第二块全屏缓冲区。
-    static uint8_t line[428 * sizeof(uint16_t)];
+    // 逐行复制文件原始字节，保持 standby.bin 的既有 RGB565 字节序；
+    // 行缓冲按需在 PSRAM 临时申请、读完即释放，避免常驻 856B 内部 DRAM。
+    const size_t row_bytes = (size_t)HAL_Get_Screen_Width() * sizeof(uint16_t);
+    uint8_t *line = static_cast<uint8_t *>(
+        heap_caps_malloc_prefer(row_bytes, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+    if (!line)
+    {
+        file.close();
+        return;
+    }
     for (uint16_t y = 0; y < HAL_Get_Screen_Height(); ++y)
     {
-        const size_t row_bytes = (size_t)HAL_Get_Screen_Width() * sizeof(uint16_t);
         if (file.read(line, row_bytes) != row_bytes)
             break;
         HAL_Sprite_CopyRawRow(y, line, row_bytes);
     }
+    heap_caps_free(line);
     file.close();
 }

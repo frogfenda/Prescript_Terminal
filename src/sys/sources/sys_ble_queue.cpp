@@ -5,6 +5,9 @@
 #include "sys/sys_ble_queue.h"
 #include <freertos/FreeRTOS.h>
 #include <string.h>
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+#include <esp_heap_caps.h>
+#endif
 
 namespace
 {
@@ -13,7 +16,44 @@ namespace
 
     portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 
-    SysCmdLine s_lines[kQueueSlots];
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+    // 命令行槽位（约 4.2 KiB）仅在任务上下文通过自旋锁读写，不进 ISR，惰性放进 PSRAM 释放内部 DRAM。
+    SysCmdLine *s_lines = nullptr;
+
+    SysCmdLine *EnsureLinesStorage()
+    {
+        SysCmdLine *current = __atomic_load_n(&s_lines, __ATOMIC_ACQUIRE);
+        if (current)
+            return current;
+
+        SysCmdLine *allocated = static_cast<SysCmdLine *>(
+            heap_caps_calloc_prefer(kQueueSlots, sizeof(SysCmdLine), 2,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+        if (!allocated)
+            return nullptr;
+
+        SysCmdLine *published = nullptr;
+        portENTER_CRITICAL(&s_lock);
+        if (s_lines == nullptr)
+        {
+            __atomic_store_n(&s_lines, allocated, __ATOMIC_RELEASE);
+            published = allocated;
+            allocated = nullptr;
+        }
+        else
+        {
+            published = s_lines;
+        }
+        portEXIT_CRITICAL(&s_lock);
+
+        if (allocated)
+            heap_caps_free(allocated);
+        return published;
+    }
+#else
+    SysCmdLine s_lines_storage[kQueueSlots];
+    SysCmdLine *EnsureLinesStorage() { return s_lines_storage; }
+#endif
     uint8_t s_head = 0;
     uint8_t s_count = 0;
 
@@ -50,11 +90,12 @@ bool SysCmdQueue_Push(SysCmdSource source, const char *text, size_t length, uint
         return false;
     }
 
+    SysCmdLine *lines = EnsureLinesStorage();
     bool accepted = false;
     portENTER_CRITICAL(&s_lock);
-    if (s_count < kQueueSlots)
+    if (lines != nullptr && s_count < kQueueSlots)
     {
-        SysCmdLine &slot = s_lines[(s_head + s_count) % kQueueSlots];
+        SysCmdLine &slot = lines[(s_head + s_count) % kQueueSlots];
         slot.source = source;
         slot.session = session;
         slot.length = static_cast<uint16_t>(length);
@@ -80,11 +121,12 @@ void SysCmdQueue_Reject(SysCmdSource source, SysCmdReject reason, const char *he
 
 bool SysCmdQueue_Pop(SysCmdLine &out)
 {
+    SysCmdLine *lines = EnsureLinesStorage();
     bool found = false;
     portENTER_CRITICAL(&s_lock);
-    if (s_count > 0)
+    if (lines != nullptr && s_count > 0)
     {
-        const SysCmdLine &slot = s_lines[s_head];
+        const SysCmdLine &slot = lines[s_head];
         out.source = slot.source;
         out.session = slot.session;
         out.length = slot.length;
@@ -114,18 +156,22 @@ bool SysCmdQueue_PopReject(SysCmdRejectNotice &out)
 
 void SysCmdQueue_DropSource(SysCmdSource source)
 {
+    SysCmdLine *lines = EnsureLinesStorage();
     portENTER_CRITICAL(&s_lock);
     // 按原顺序压缩保留其他来源的请求，只移除指定来源。
     uint8_t kept = 0;
-    for (uint8_t i = 0; i < s_count; ++i)
+    if (lines != nullptr)
     {
-        const uint8_t from = (s_head + i) % kQueueSlots;
-        if (s_lines[from].source == source)
-            continue;
-        const uint8_t to = (s_head + kept) % kQueueSlots;
-        if (to != from)
-            s_lines[to] = s_lines[from];
-        ++kept;
+        for (uint8_t i = 0; i < s_count; ++i)
+        {
+            const uint8_t from = (s_head + i) % kQueueSlots;
+            if (lines[from].source == source)
+                continue;
+            const uint8_t to = (s_head + kept) % kQueueSlots;
+            if (to != from)
+                lines[to] = lines[from];
+            ++kept;
+        }
     }
     s_count = kept;
     // 拒收回包同样属于旧连接，不能留给下一个客户端。

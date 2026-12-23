@@ -118,8 +118,9 @@ void UIGacha::ExtractionAnimation::DrawMirrorFrame(uint32_t elapsed_ms, uint32_t
     const float t=motion_ms*.001f;
     const float sweep=Mix(-38,width_+82,Clamp(((float)elapsed_ms-SWEEP_START_MS)/(SWEEP_END_MS-SWEEP_START_MS)));
     const float angle=kPi*.5f*Smooth(((float)elapsed_ms-FLIP_START_MS)/(DURATION_MS-FLIP_START_MS));
-    for (const Shard &s:shards_)
+    for (int idx=0;idx<PULL_COUNT;++idx)
     {
+        const Shard &s=shards_[idx];
         const Polygon p=Project(s,t,angle);
         if (p.count<3||Area(p)<.1f) continue;
         const float light=.5f+.5f*sinf(t*2.9f+s.phase);

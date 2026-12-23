@@ -9,6 +9,10 @@
 #include "hal/hal_display_config.h"
 #include "ui/ui_text.h"
 #include "ui/ui_theme.h"
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+#include <esp_heap_caps.h>
+#include <new>
+#endif
 
 namespace UIGacha { namespace Detail
 {
@@ -113,10 +117,34 @@ namespace UIGacha { namespace Detail
 
 using namespace UIGacha::Detail;
 
+void UIGacha::ExtractionAnimation::Release()
+{
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+    if (shards_)
+    {
+        heap_caps_free(shards_);
+        shards_ = nullptr;
+    }
+#endif
+    width_ = 0;
+    height_ = 0;
+}
+
 void UIGacha::ExtractionAnimation::Start(uint32_t seed, const PullAppearance (&pulls)[PULL_COUNT], int width, int height, AnimationStyle style)
 {
     style_=style; width_=width; height_=height;
     if (width<32||height<24) { width_=0; return; }
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+    if (!shards_)
+    {
+        void *mem = heap_caps_calloc_prefer(
+            PULL_COUNT, sizeof(Detail::Shard), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+        if (!mem) { width_ = 0; return; }
+        shards_ = static_cast<Detail::Shard *>(mem);
+        for (int i = 0; i < PULL_COUNT; ++i)
+            new (&shards_[i]) Detail::Shard();
+    }
+#endif
     const float sx=width/(float)HAL::DisplayConfig::LOGICAL_WIDTH;
     const float sy=height/(float)HAL::DisplayConfig::LOGICAL_HEIGHT;
     // 候选点采用最小间距拒绝采样，最多尝试 32 组；固定上限避免病态种子阻塞主循环。
@@ -176,12 +204,18 @@ void UIGacha::ExtractionAnimation::Draw(uint32_t elapsed_ms) const
 
 void UIGacha::ExtractionAnimation::SetPulls(const PullAppearance (&pulls)[PULL_COUNT])
 {
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+    if (!shards_) return;
+#endif
     for (int i=0;i<PULL_COUNT;++i) shards_[i].appearance=pulls[i];
 }
 
 void UIGacha::ExtractionAnimation::DrawIdle(uint32_t motion_ms) const
 {
     if (!width_) return;
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+    if (!shards_) return;
+#endif
     if (style_ == AnimationStyle::BusWindow) { DrawBusFrame(0,motion_ms,true); return; }
     DrawMirrorFrame(0, motion_ms, true);
 }
@@ -189,6 +223,9 @@ void UIGacha::ExtractionAnimation::DrawIdle(uint32_t motion_ms) const
 void UIGacha::ExtractionAnimation::Draw(uint32_t elapsed_ms, uint32_t motion_ms) const
 {
     if (!width_||elapsed_ms>=DurationMs()) return;
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+    if (!shards_) return;
+#endif
     if (style_ == AnimationStyle::BusWindow) { DrawBusFrame(elapsed_ms,motion_ms,false); return; }
     DrawMirrorFrame(elapsed_ms, motion_ms, false);
 }

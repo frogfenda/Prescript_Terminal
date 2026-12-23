@@ -15,6 +15,7 @@ AppPrescript 只负责“抽取哪条指令、什么时候进入 CHAOS/DECODE/DO
 #include "ui/ui_text.h"
 #include "ui/ui_theme.h"
 #include "hal/hal.h"
+#include <esp_heap_caps.h>
 
 namespace UIPrescript {
 
@@ -30,7 +31,17 @@ static const int ANIM4_BASE_FRAMES = 6;
 static const int ANIM4_DELAY = 20;
 
 static const int CACHE_SIZE = 300;
-static char g_glitchPool[CACHE_SIZE][4];
+// 乱码字符池惰性分配在 PSRAM，释放 1.2 KiB 常驻内部 DRAM。
+static char (*g_glitchPool)[4] = nullptr;
+
+bool ensureGlitchPool()
+{
+    if (g_glitchPool)
+        return true;
+    g_glitchPool = reinterpret_cast<char (*)[4]>(
+        heap_caps_calloc_prefer(CACHE_SIZE, 4, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+    return g_glitchPool != nullptr;
+}
 
 // 乱码池只提供尚未辨认的文书字符；不以网络入侵或致命故障措辞充当普通接收动画。
 const char* GLOBAL_CHINESE_DICT = "指令接收等待文字残片序列排列校对记录纸张墨迹信封编号日期时刻姓名收件归档封存缺页空白模糊辨认抄录传递回执终端";
@@ -718,7 +729,7 @@ void appendGlitchForChar(char* out, int& idx, int charLen, bool allowChinese)
 {
     if (allowChinese && charLen > 1)
     {
-        if (random(100) < 40)
+        if (g_glitchPool && random(100) < 40)
         {
             int p = random(CACHE_SIZE);
             out[idx++] = g_glitchPool[p][0];
@@ -889,7 +900,7 @@ void buildMatrixBackgroundRow(char* rowBuf, int bufCap, SystemLang_t lang, int m
 
     while (bufIdx < bufCap - 4 && gridW < maxGridW)
     {
-        if (lang == LANG_ZH && random(100) < 14 && gridW <= maxGridW - 2)
+        if (g_glitchPool && lang == LANG_ZH && random(100) < 14 && gridW <= maxGridW - 2)
         {
             int p = random(CACHE_SIZE);
             rowBuf[bufIdx++] = g_glitchPool[p][0];
@@ -906,31 +917,27 @@ void buildMatrixBackgroundRow(char* rowBuf, int bufCap, SystemLang_t lang, int m
     rowBuf[bufIdx] = '\0';
 }
 
-/*
- * 默认矩阵解码动画只需要一张全屏 lucky 表。
- * 这张表不能放在 playMatrixLock() 的局部栈上，否则 ESP32 Arduino loop 任务栈容易被打满。
- * 缓存放在 UI 模块静态区，动画仍然是单线程串行调用，不存在重入问题。
- */
-static uint8_t g_matrixLucky[MAX_RENDER_LINES][MAX_GRID_COLS];
-
 void playMatrixLock(TextLayout& layout, int drawLines, ProcedureTick cb)
 {
     DecoderMetrics m = metrics(layout.lang);
 
     /*
-     * 默认动画回到“单层全屏矩阵解码”的逻辑，但把真实指令放入同一套矩阵排布。
-     *
-     * 关键修正：
-     * - 不再额外覆盖一层居中文本，避免出现“双层/切割”的感觉；
-     * - 每个屏幕行先生成一个最终目标串：目标区域外最终为空格，目标区域内最终为真实指令；
-     * - 目标串的左侧用空格数量实现居中，DONE 状态也按同一套行网格/空格宽度计算 x；
-     * - 动画过程中每个格子未锁定时显示乱码，锁定后变成真实字符或空白。
-     *
-     * 这样按下确认后，屏幕上的 7 行乱码会在同一位置逐步解码，最终原地留下居中指令。
+     * 矩阵解码的 lucky 表（约 1.9 KiB）仅在本动画期间使用，临时从 PSRAM 申请、结束即释，
+     * 避免常驻内部 DRAM 也避免占满主循环栈；申请失败时安全退回立即锁定。
      */
+    auto *matrixLucky = reinterpret_cast<uint8_t (*)[MAX_GRID_COLS]>(
+        heap_caps_malloc_prefer(sizeof(uint8_t) * MAX_RENDER_LINES * MAX_GRID_COLS, 2,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+    if (!matrixLucky)
+    {
+        drawDoneFrameToSprite(layout, 0);
+        HAL_Screen_Update();
+        return;
+    }
+
     for (int r = 0; r < m.maxLines; ++r)
         for (int c = 0; c < m.maxCols; ++c)
-            g_matrixLucky[r][c] = random(11) + 2;
+            matrixLucky[r][c] = random(11) + 2;
 
     int startVisualRow = 0;
     if (layout.actualLines > 0 && layout.actualLines <= m.maxLines)
@@ -967,7 +974,7 @@ void playMatrixLock(TextLayout& layout, int drawLines, ProcedureTick cb)
                 int luckCol = currentW;
                 if (luckCol >= MAX_GRID_COLS) luckCol = MAX_GRID_COLS - 1;
 
-                if (frame >= g_matrixLucky[r][luckCol])
+                if (frame >= matrixLucky[r][luckCol])
                 {
                     for (int b = 0; b < clen && bufIdx < (int)sizeof(rowBuf) - 1; ++b)
                         rowBuf[bufIdx++] = targetLine[byteIdx + b];
@@ -988,10 +995,10 @@ void playMatrixLock(TextLayout& layout, int drawLines, ProcedureTick cb)
                 int luckCol = currentW;
                 if (luckCol >= MAX_GRID_COLS) luckCol = MAX_GRID_COLS - 1;
 
-                if (frame < g_matrixLucky[r][luckCol])
+                if (frame < matrixLucky[r][luckCol])
                 {
                     allLocked = false;
-                    if (layout.lang == LANG_ZH && random(100) < 40 && currentW <= m.maxCols - 2)
+                    if (g_glitchPool && layout.lang == LANG_ZH && random(100) < 40 && currentW <= m.maxCols - 2)
                     {
                         int p = random(CACHE_SIZE);
                         rowBuf[bufIdx++] = g_glitchPool[p][0];
@@ -1022,6 +1029,8 @@ void playMatrixLock(TextLayout& layout, int drawLines, ProcedureTick cb)
         if (allLocked) break;
         delayFrame(ANIM1_DELAY);
     }
+
+    heap_caps_free(matrixLucky);
 }
 
 
@@ -1029,6 +1038,8 @@ void playMatrixLock(TextLayout& layout, int drawLines, ProcedureTick cb)
 
 void InitGlitchPool()
 {
+    if (!ensureGlitchPool())
+        return;
     int totalChars = strlen(GLOBAL_CHINESE_DICT) / 3;
     for (int i = 0; i < CACHE_SIZE; ++i)
     {
@@ -1282,13 +1293,6 @@ void DecodeOverlayAnimator::finishImmediately()
 
 void PrepareLayoutFromRule(const char* rule, SystemLang_t lang, uint16_t color, TextLayout& out)
 {
-    static char raw[1024];
-    static char formatted[2048];
-
-    if (!rule) rule = "";
-    snprintf(raw, sizeof(raw), "_%s_", rule);
-    raw[sizeof(raw) - 1] = '\0';
-
     out.lang = lang;
     out.color = color;
     out.actualLines = 0;
@@ -1300,9 +1304,27 @@ void PrepareLayoutFromRule(const char* rule, SystemLang_t lang, uint16_t color, 
         out.lineX[i] = 0;
     }
 
+    // 排版暂存区（1 KiB raw + 2 KiB formatted）仅在单次排版期间使用，临时从 PSRAM 申请、立即释放。
+    constexpr size_t RAW_BYTES = 1024;
+    constexpr size_t FORMATTED_BYTES = 2048;
+    char *scratch = static_cast<char *>(
+        heap_caps_malloc_prefer(RAW_BYTES + FORMATTED_BYTES, 2,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+    if (!scratch)
+        return;
+
+    char *raw = scratch;
+    char *formatted = scratch + RAW_BYTES;
+
+    if (!rule) rule = "";
+    snprintf(raw, RAW_BYTES, "_%s_", rule);
+    raw[RAW_BYTES - 1] = '\0';
+    formatted[0] = '\0';
+
     if (lang == LANG_ZH) formatChineseToGrid(raw, formatted);
     else formatEnglishToGrid(raw, formatted);
     out.actualLines = splitToLines(formatted, out.lines);
+    heap_caps_free(scratch);
 
     // 排版完成后统一计算每行最终 x 和短文本垂直居中位置。
     // 动画阶段复用这些坐标，避免乱码字符宽度变化导致文本左右抖动。
@@ -1335,7 +1357,7 @@ void buildChaosRowByGrid(char* rowBuf, int bufCap, SystemLang_t lang, int maxGri
     while (bufIdx < bufCap - 4)
     {
         // 乱码态保留少量中文文书残片，但不要让每行堆满中文大字模。
-        if (lang == LANG_ZH && random(100) < 18 && gridW <= maxGridW - 2)
+        if (g_glitchPool && lang == LANG_ZH && random(100) < 18 && gridW <= maxGridW - 2)
         {
             int pick = random(CACHE_SIZE);
             if (!appendChaosTokenByGrid(rowBuf, bufIdx, bufCap, gridW, g_glitchPool[pick], 3, 2, maxGridW))

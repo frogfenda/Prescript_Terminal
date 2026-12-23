@@ -20,7 +20,9 @@
 #include "ui/ui_frame.h"
 #include "ui/ui_theme.h"
 #include "lang/ui_strings.h"
+#include <esp_heap_caps.h>
 #include <math.h>
+#include <new>
 
 namespace
 {
@@ -80,8 +82,30 @@ private:
     uint32_t m_last_frame_ms = 0;
     const char *m_question = nullptr;
     OracleAnswer m_answer;
-    UIPrescript::TextLayout m_layout;
+    // TextLayout 约 5.3 KiB，仅进入纺织机页时在 PSRAM 按需创建、退出即释放。
+    UIPrescript::TextLayout *m_layout = nullptr;
     AudioHandle m_audio_handle = AUDIO_HANDLE_INVALID;
+
+    bool ensureLayout()
+    {
+        if (m_layout)
+            return true;
+        void *mem = heap_caps_malloc_prefer(
+            sizeof(UIPrescript::TextLayout), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+        if (!mem)
+            return false;
+        m_layout = new (mem) UIPrescript::TextLayout();
+        return true;
+    }
+
+    void releaseLayout()
+    {
+        if (!m_layout)
+            return;
+        m_layout->~TextLayout();
+        heap_caps_free(m_layout);
+        m_layout = nullptr;
+    }
 
     /** 停止纺织机自己持有的 Voice，不按总线粗暴停止其他应用或系统声音。 */
     void stopOwnedAudio(uint16_t fadeMs = 0)
@@ -180,14 +204,19 @@ private:
 
     void executeDecode()
     {
+        if (!ensureLayout())
+        {
+            m_state = S_ERROR;
+            return;
+        }
         SystemLang_t lang = appManager.getLanguage();
         const auto &content = m_answer.content;
         const String text = (content.flags & PRESCRIPT_APPLY_TARGET) ? SysPrescriptTarget_Apply(content.text.c_str()) : String(content.text.c_str());
-        UIPrescript::PrepareLayoutFromRule(text.c_str(), lang, content.color, m_layout);
+        UIPrescript::PrepareLayoutFromRule(text.c_str(), lang, content.color, *m_layout);
 
         beginProcedureSound();
-        UIPrescript::PlayDecodeSequence(m_layout, sysConfig.decode_anim_style, procedureTick);
-        UIPrescript::DrawDoneFrame(m_layout, 0);
+        UIPrescript::PlayDecodeSequence(*m_layout, sysConfig.decode_anim_style, procedureTick);
+        UIPrescript::DrawDoneFrame(*m_layout, 0);
 
         stopOwnedAudio(15);
         AudioPlayOptions options;
@@ -203,12 +232,14 @@ private:
 
     void drawResultFrame()
     {
-        UIPrescript::DrawDoneFrame(m_layout, 0);
+        if (m_layout)
+            UIPrescript::DrawDoneFrame(*m_layout, 0);
     }
 
 public:
     void onCreate() override
     {
+        ensureLayout();
         UIPrescript::InitGlitchPool();
         m_selected = 0;
         m_last_frame_ms = 0;
@@ -245,6 +276,7 @@ public:
     void onDestroy() override
     {
         stopOwnedAudio();
+        releaseLayout();
     }
 
     void onKnob(int delta) override

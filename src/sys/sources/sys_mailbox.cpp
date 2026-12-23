@@ -1,12 +1,14 @@
 /*
-【模块职责】实现广播/私人双信箱、独立接收游标以及普通/日期文本的可靠主循环分发。
-【存储布局】两路共用固定槽位，消息带渠道与持久接收顺序；旧版槽位无损迁移为私信。
+【模块职责】实现广播/私人双信箱、独立接收游标以及统一指令格式的可靠主循环分发。
+【存储布局】两路共用固定 24 槽位（每条统一指令 schema v3）；旧版 V1/V2 槽位开机无损原地迁移为 V3。
+【内存边界】V3 单条记录约 1.27 KiB，所有槽位读写和筛选均复用互斥锁保护的 PSRAM 工作槽，避免占用主循环栈空间。
 */
 #include "sys/sys_mailbox.h"
 
 #include <cstddef>
 #include <cstring>
 #include <esp_err.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <nvs.h>
@@ -24,9 +26,37 @@ namespace
     constexpr char kMigrationNamespace[] = "sys_migrate";
     constexpr char kMigrationKey[] = "mailbox_v1";
     constexpr uint32_t kRecordMagic = 0x50544D42UL; // "PTMB"
-    constexpr uint16_t kSchemaVersion = 2;
+    constexpr uint16_t kSchemaVersion = 3;
+    constexpr uint8_t kValidFlagsMask =
+        PRESCRIPT_HAS_TITLE | PRESCRIPT_HAS_COLOR | PRESCRIPT_APPLY_TARGET | PRESCRIPT_ALERT;
 
+    /** 统一指令格式信箱记录（schema v3，与固件 PrescriptContent 全属性一一对应）。 */
     struct __attribute__((packed)) StoredMailboxMessage
+    {
+        uint32_t magic;
+        uint16_t schema_version;
+        uint16_t record_size;
+        uint64_t sequence;
+        uint8_t type;
+        uint8_t mailbox;
+        uint16_t color;
+        uint8_t audio;
+        uint8_t flags;
+        int64_t trigger_epoch;
+        char message_id[37];
+        char sender_public_id[65];
+        char sender_alias[33];
+        char title[SYS_MAILBOX_TITLE_MAX + 1];
+        char text[SYS_MAILBOX_CONTENT_MAX + 1];
+        uint64_t receive_order;
+        uint32_t checksum;
+    };
+
+    static_assert(sizeof(StoredMailboxMessage) == 1267,
+                  "Mailbox 记录布局变化时必须提升 schema_version");
+
+    /** 历史 V1(552B) / V2(560B) 布局，仅用于开机无损升级迁移至 V3。 */
+    struct __attribute__((packed)) LegacyMailboxMessageV2
     {
         uint32_t magic;
         uint16_t schema_version;
@@ -39,15 +69,15 @@ namespace
         char message_id[37];
         char sender_public_id[65];
         char sender_alias[33];
-        char content[SYS_MAILBOX_CONTENT_MAX + 1];
+        char content[385];
         uint64_t receive_order;
         uint32_t checksum;
     };
 
-    static_assert(sizeof(StoredMailboxMessage) == 560,
-                  "Mailbox 记录布局变化时必须提升 schema_version");
-    constexpr size_t kLegacyRecordSize = 552;
-    constexpr size_t kLegacyChecksumOffset = 548;
+    static_assert(sizeof(LegacyMailboxMessageV2) == 560, "历史 V2 信箱布局不可变动");
+    constexpr size_t kLegacyV1RecordSize = 552;
+    constexpr size_t kLegacyV1ChecksumOffset = 548;
+    constexpr size_t kLegacyV2RecordSize = sizeof(LegacyMailboxMessageV2);
 
     SemaphoreHandle_t s_mutex = nullptr;
     portMUX_TYPE s_cursorMux = portMUX_INITIALIZER_UNLOCKED;
@@ -59,6 +89,11 @@ namespace
     uint8_t s_instantPendingCount = 0;
     uint8_t s_scheduledPendingCount = 0;
     int64_t s_nextScheduledEpoch = 0;
+
+    // 互斥锁保护的 PSRAM 工作槽，避免在 Arduino 主循环栈上分配约 1.27 KiB 的记录对象。
+    StoredMailboxMessage *s_slotScratch = nullptr;
+    StoredMailboxMessage *s_selectedScratch = nullptr;
+    LegacyMailboxMessageV2 *s_legacyScratch = nullptr;
 
     class ScopedLock
     {
@@ -75,9 +110,57 @@ namespace
         bool locked_;
     };
 
+    bool EnsureScratchBuffers()
+    {
+        if (!s_slotScratch)
+            s_slotScratch = static_cast<StoredMailboxMessage *>(heap_caps_calloc(
+                1, sizeof(StoredMailboxMessage), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!s_selectedScratch)
+            s_selectedScratch = static_cast<StoredMailboxMessage *>(heap_caps_calloc(
+                1, sizeof(StoredMailboxMessage), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!s_legacyScratch)
+            s_legacyScratch = static_cast<LegacyMailboxMessageV2 *>(heap_caps_calloc(
+                1, sizeof(LegacyMailboxMessageV2), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        return s_slotScratch != nullptr && s_selectedScratch != nullptr && s_legacyScratch != nullptr;
+    }
+
     bool IsMailboxValid(SysMailboxKind mailbox)
     {
         return mailbox == SysMailboxKind::Private || mailbox == SysMailboxKind::Broadcast;
+    }
+
+    bool IsAudioValid(AudioAssetId audio)
+    {
+        switch (audio)
+        {
+        case AudioAssetId::Invalid:
+        case AudioAssetId::CoinHeads:
+        case AudioAssetId::CoinTails:
+        case AudioAssetId::Ahab:
+        case AudioAssetId::Procedure:
+        case AudioAssetId::Final:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    bool IsNullTerminated(const char *value, size_t capacity)
+    {
+        return value && memchr(value, '\0', capacity) != nullptr;
+    }
+
+    bool IsTitleValid(const char *title, size_t capacity)
+    {
+        if (!IsNullTerminated(title, capacity))
+            return false;
+        for (const char *p = title; *p; ++p)
+        {
+            const uint8_t ch = static_cast<uint8_t>(*p);
+            if (ch < 0x20 || ch == 0x7F)
+                return false;
+        }
+        return true;
     }
 
     uint32_t CalculateBytesChecksum(const uint8_t *bytes, size_t length)
@@ -110,11 +193,6 @@ namespace
         snprintf(output, output_size, "msg%02u", static_cast<unsigned>(slot));
     }
 
-    bool IsNullTerminated(const char *value, size_t capacity)
-    {
-        return value && memchr(value, '\0', capacity) != nullptr;
-    }
-
     bool IsRecordValid(const StoredMailboxMessage &record)
     {
         return record.magic == kRecordMagic &&
@@ -124,12 +202,72 @@ namespace
                IsMailboxValid(static_cast<SysMailboxKind>(record.mailbox)) && record.receive_order > 0 &&
                record.type <= static_cast<uint8_t>(SysMailboxMessageType::ScheduledText) &&
                (record.type != static_cast<uint8_t>(SysMailboxMessageType::ScheduledText) || record.trigger_epoch > 0) &&
+               (record.flags & ~kValidFlagsMask) == 0 &&
+               IsAudioValid(static_cast<AudioAssetId>(record.audio)) &&
                IsNullTerminated(record.message_id, sizeof(record.message_id)) &&
                IsNullTerminated(record.sender_public_id, sizeof(record.sender_public_id)) &&
                IsNullTerminated(record.sender_alias, sizeof(record.sender_alias)) &&
-               IsNullTerminated(record.content, sizeof(record.content)) &&
-               record.message_id[0] != '\0' && record.sender_public_id[0] != '\0' && record.content[0] != '\0' &&
+               IsTitleValid(record.title, sizeof(record.title)) &&
+               IsNullTerminated(record.text, sizeof(record.text)) &&
+               record.message_id[0] != '\0' && record.sender_public_id[0] != '\0' && record.text[0] != '\0' &&
                record.checksum == CalculateChecksum(record);
+    }
+
+    bool UpgradeLegacyToV3(const uint8_t *raw, size_t length, StoredMailboxMessage *out)
+    {
+        if (!s_legacyScratch || (length != kLegacyV1RecordSize && length != kLegacyV2RecordSize))
+            return false;
+        memset(s_legacyScratch, 0, sizeof(*s_legacyScratch));
+        memcpy(s_legacyScratch, raw, length);
+        if (s_legacyScratch->magic != kRecordMagic)
+            return false;
+
+        if (length == kLegacyV1RecordSize && s_legacyScratch->schema_version == 1)
+        {
+            uint32_t legacy_checksum = 0;
+            memcpy(&legacy_checksum, raw + kLegacyV1ChecksumOffset, sizeof(legacy_checksum));
+            if (s_legacyScratch->record_size != kLegacyV1RecordSize ||
+                legacy_checksum != CalculateBytesChecksum(raw, kLegacyV1ChecksumOffset))
+                return false;
+            s_legacyScratch->mailbox = static_cast<uint8_t>(SysMailboxKind::Private);
+            s_legacyScratch->receive_order = s_legacyScratch->sequence;
+        }
+        else if (length == kLegacyV2RecordSize && s_legacyScratch->schema_version == 2)
+        {
+            const uint32_t expected = CalculateBytesChecksum(
+                raw, offsetof(LegacyMailboxMessageV2, checksum));
+            if (s_legacyScratch->record_size != kLegacyV2RecordSize || s_legacyScratch->checksum != expected)
+                return false;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (!IsNullTerminated(s_legacyScratch->message_id, sizeof(s_legacyScratch->message_id)) ||
+            !IsNullTerminated(s_legacyScratch->sender_public_id, sizeof(s_legacyScratch->sender_public_id)) ||
+            !IsNullTerminated(s_legacyScratch->sender_alias, sizeof(s_legacyScratch->sender_alias)) ||
+            !IsNullTerminated(s_legacyScratch->content, sizeof(s_legacyScratch->content)))
+            return false;
+
+        memset(out, 0, sizeof(*out));
+        out->magic = kRecordMagic;
+        out->schema_version = kSchemaVersion;
+        out->record_size = sizeof(StoredMailboxMessage);
+        out->sequence = s_legacyScratch->sequence;
+        out->type = s_legacyScratch->type;
+        out->mailbox = s_legacyScratch->mailbox;
+        out->color = s_legacyScratch->font_color;
+        out->audio = static_cast<uint8_t>(AudioAssetId::Invalid);
+        out->flags = PRESCRIPT_HAS_COLOR | PRESCRIPT_APPLY_TARGET;
+        out->trigger_epoch = s_legacyScratch->trigger_epoch;
+        strlcpy(out->message_id, s_legacyScratch->message_id, sizeof(out->message_id));
+        strlcpy(out->sender_public_id, s_legacyScratch->sender_public_id, sizeof(out->sender_public_id));
+        strlcpy(out->sender_alias, s_legacyScratch->sender_alias, sizeof(out->sender_alias));
+        strlcpy(out->text, s_legacyScratch->content, sizeof(out->text));
+        out->receive_order = s_legacyScratch->receive_order;
+        out->checksum = CalculateChecksum(*out);
+        return IsRecordValid(*out);
     }
 
     esp_err_t ReadSlot(nvs_handle_t handle, uint8_t slot, StoredMailboxMessage *record,
@@ -141,30 +279,23 @@ namespace
         BuildSlotKey(slot, key, sizeof(key));
         size_t length = sizeof(*record);
         const esp_err_t error = nvs_get_blob(handle, key, record, &length);
+        if (error != ESP_OK)
+            return error;
         /*
-         * V1 的前 548 字节与 V2 一致（原 reserved 改作 mailbox）；先验证旧校验和再转换。
-         * Init 会把转换结果持久化。中途掉电时，已经迁移的 V2 与尚未迁移的 V1 都可重读。
+         * 兼容历史 V1(552B) 与 V2(560B) 记录：先校验旧校验和再转换为 V3。
+         * Init 会将迁移结果落盘；中途掉电时，已迁移的 V3 与未迁移的旧槽都可重读。
          */
-        if (error == ESP_OK && length == kLegacyRecordSize && record->schema_version == 1)
+        if (length == kLegacyV1RecordSize || length == kLegacyV2RecordSize)
         {
-            uint32_t legacy_checksum = 0;
-            memcpy(&legacy_checksum, reinterpret_cast<const uint8_t *>(record) + kLegacyChecksumOffset,
-                   sizeof(legacy_checksum));
-            if (record->record_size != kLegacyRecordSize || legacy_checksum !=
-                CalculateBytesChecksum(reinterpret_cast<const uint8_t *>(record), kLegacyChecksumOffset))
+            if (!UpgradeLegacyToV3(reinterpret_cast<const uint8_t *>(record), length, record))
                 return ESP_ERR_INVALID_STATE;
-            record->schema_version = kSchemaVersion;
-            record->record_size = sizeof(*record);
-            record->mailbox = static_cast<uint8_t>(SysMailboxKind::Private);
-            record->receive_order = record->sequence;
-            record->checksum = CalculateChecksum(*record);
-            length = sizeof(*record);
             if (was_legacy)
                 *was_legacy = true;
+            return ESP_OK;
         }
-        if (error == ESP_OK && (length != sizeof(*record) || !IsRecordValid(*record)))
+        if (length != sizeof(*record) || !IsRecordValid(*record))
             return ESP_ERR_INVALID_STATE;
-        return error;
+        return ESP_OK;
     }
 
     esp_err_t WriteSlot(nvs_handle_t handle, uint8_t slot, StoredMailboxMessage *record)
@@ -175,29 +306,40 @@ namespace
         return nvs_set_blob(handle, key, record, sizeof(*record));
     }
 
+    PrescriptContentView BuildContentView(const StoredMailboxMessage &record)
+    {
+        PrescriptContentView content(record.text);
+        content.title = (record.flags & PRESCRIPT_HAS_TITLE) ? record.title : nullptr;
+        content.color = (record.flags & PRESCRIPT_HAS_COLOR) ? record.color : 0x07FF;
+        content.audio = static_cast<AudioAssetId>(record.audio);
+        content.flags = record.flags & (PRESCRIPT_APPLY_TARGET | PRESCRIPT_ALERT);
+        return content;
+    }
+
     /** 只在初始化或删除成功后重建轻量摘要，避免空信箱在每轮主循环扫描 NVS。 */
     bool RebuildPendingSummary(nvs_handle_t handle)
     {
+        if (!s_slotScratch)
+            return false;
         uint8_t instant_count = 0;
         uint8_t scheduled_count = 0;
         int64_t next_scheduled = 0;
         for (uint8_t slot = 0; slot < SYS_MAILBOX_CAPACITY; ++slot)
         {
-            StoredMailboxMessage record = {};
-            const esp_err_t error = ReadSlot(handle, slot, &record);
+            const esp_err_t error = ReadSlot(handle, slot, s_slotScratch);
             if (error == ESP_ERR_NVS_NOT_FOUND)
                 continue;
             if (error != ESP_OK)
                 return false;
-            if (record.type == static_cast<uint8_t>(SysMailboxMessageType::InstantText))
+            if (s_slotScratch->type == static_cast<uint8_t>(SysMailboxMessageType::InstantText))
             {
                 ++instant_count;
             }
             else
             {
                 ++scheduled_count;
-                if (next_scheduled == 0 || record.trigger_epoch < next_scheduled)
-                    next_scheduled = record.trigger_epoch;
+                if (next_scheduled == 0 || s_slotScratch->trigger_epoch < next_scheduled)
+                    next_scheduled = s_slotScratch->trigger_epoch;
             }
         }
         s_instantPendingCount = instant_count;
@@ -260,15 +402,14 @@ namespace
     bool RemoveSequence(SysMailboxKind mailbox, uint64_t sequence)
     {
         ScopedLock lock;
-        if (!lock.locked())
+        if (!lock.locked() || !s_slotScratch)
             return false;
         nvs_handle_t handle = 0;
         if (nvs_open_from_partition(kPartitionLabel, kNamespace, NVS_READWRITE, &handle) != ESP_OK)
             return false;
         for (uint8_t slot = 0; slot < SYS_MAILBOX_CAPACITY; ++slot)
         {
-            StoredMailboxMessage record = {};
-            const esp_err_t read_error = ReadSlot(handle, slot, &record);
+            const esp_err_t read_error = ReadSlot(handle, slot, s_slotScratch);
             if (read_error == ESP_ERR_NVS_NOT_FOUND)
                 continue;
             if (read_error != ESP_OK)
@@ -276,7 +417,8 @@ namespace
                 nvs_close(handle);
                 return false;
             }
-            if (record.sequence != sequence || record.mailbox != static_cast<uint8_t>(mailbox))
+            if (s_slotScratch->sequence != sequence ||
+                s_slotScratch->mailbox != static_cast<uint8_t>(mailbox))
                 continue;
             char key[8] = {};
             BuildSlotKey(slot, key, sizeof(key));
@@ -292,10 +434,10 @@ namespace
         return false;
     }
 
-    bool FindNextInstant(StoredMailboxMessage &selected)
+    /** 调用方必须在主循环串行使用返回的 s_selectedScratch，并在下一次信箱扫描前完成消费。 */
+    bool FindNextInstantLocked(StoredMailboxMessage &selected)
     {
-        ScopedLock lock;
-        if (!lock.locked())
+        if (!s_slotScratch)
             return false;
         nvs_handle_t handle = 0;
         if (nvs_open_from_partition(kPartitionLabel, kNamespace, NVS_READONLY, &handle) != ESP_OK)
@@ -303,8 +445,7 @@ namespace
         bool found = false;
         for (uint8_t slot = 0; slot < SYS_MAILBOX_CAPACITY; ++slot)
         {
-            StoredMailboxMessage candidate = {};
-            const esp_err_t error = ReadSlot(handle, slot, &candidate);
+            const esp_err_t error = ReadSlot(handle, slot, s_slotScratch);
             if (error == ESP_ERR_NVS_NOT_FOUND)
                 continue;
             if (error != ESP_OK)
@@ -312,12 +453,13 @@ namespace
                 found = false;
                 break;
             }
-            if (candidate.type != static_cast<uint8_t>(SysMailboxMessageType::InstantText))
+            if (s_slotScratch->type != static_cast<uint8_t>(SysMailboxMessageType::InstantText))
                 continue;
-            if (!found || candidate.receive_order < selected.receive_order ||
-                (candidate.receive_order == selected.receive_order && ChannelSequenceBefore(candidate, selected)))
+            if (!found || s_slotScratch->receive_order < selected.receive_order ||
+                (s_slotScratch->receive_order == selected.receive_order &&
+                 ChannelSequenceBefore(*s_slotScratch, selected)))
             {
-                selected = candidate;
+                selected = *s_slotScratch;
                 found = true;
             }
         }
@@ -325,10 +467,9 @@ namespace
         return found;
     }
 
-    bool FindNextDueScheduled(time_t now, StoredMailboxMessage &selected)
+    bool FindNextDueScheduledLocked(time_t now, StoredMailboxMessage &selected)
     {
-        ScopedLock lock;
-        if (!lock.locked())
+        if (!s_slotScratch)
             return false;
         nvs_handle_t handle = 0;
         if (nvs_open_from_partition(kPartitionLabel, kNamespace, NVS_READONLY, &handle) != ESP_OK)
@@ -336,8 +477,7 @@ namespace
         bool found = false;
         for (uint8_t slot = 0; slot < SYS_MAILBOX_CAPACITY; ++slot)
         {
-            StoredMailboxMessage candidate = {};
-            const esp_err_t error = ReadSlot(handle, slot, &candidate);
+            const esp_err_t error = ReadSlot(handle, slot, s_slotScratch);
             if (error == ESP_ERR_NVS_NOT_FOUND)
                 continue;
             if (error != ESP_OK)
@@ -345,13 +485,14 @@ namespace
                 found = false;
                 break;
             }
-            if (candidate.type != static_cast<uint8_t>(SysMailboxMessageType::ScheduledText) ||
-                candidate.trigger_epoch > static_cast<int64_t>(now))
+            if (s_slotScratch->type != static_cast<uint8_t>(SysMailboxMessageType::ScheduledText) ||
+                s_slotScratch->trigger_epoch > static_cast<int64_t>(now))
                 continue;
-            if (!found || candidate.trigger_epoch < selected.trigger_epoch ||
-                (candidate.trigger_epoch == selected.trigger_epoch && ChannelSequenceBefore(candidate, selected)))
+            if (!found || s_slotScratch->trigger_epoch < selected.trigger_epoch ||
+                (s_slotScratch->trigger_epoch == selected.trigger_epoch &&
+                 ChannelSequenceBefore(*s_slotScratch, selected)))
             {
-                selected = candidate;
+                selected = *s_slotScratch;
                 found = true;
             }
         }
@@ -365,7 +506,7 @@ bool SysMailbox_Init()
     s_storageReady = false;
     if (!s_mutex)
         s_mutex = xSemaphoreCreateMutex();
-    if (!s_mutex || !PreparePartition())
+    if (!s_mutex || !EnsureScratchBuffers() || !PreparePartition())
         return false;
 
     ScopedLock lock;
@@ -399,8 +540,7 @@ bool SysMailbox_Init()
     uint64_t receive_order = 0;
     for (uint8_t slot = 0; slot < SYS_MAILBOX_CAPACITY; ++slot)
     {
-        StoredMailboxMessage record = {};
-        const esp_err_t error = ReadSlot(handle, slot, &record);
+        const esp_err_t error = ReadSlot(handle, slot, s_slotScratch);
         if (error == ESP_ERR_NVS_NOT_FOUND)
             continue;
         if (error != ESP_OK)
@@ -409,23 +549,22 @@ bool SysMailbox_Init()
             Serial.println("[设备信箱] 槽位校验失败，保留旧数据并暂停升级。");
             return false;
         }
-        if (record.receive_order > receive_order)
-            receive_order = record.receive_order;
+        if (s_slotScratch->receive_order > receive_order)
+            receive_order = s_slotScratch->receive_order;
         /* NVS 不提供多键事务；掉电在写槽与写游标之间时，用已校验的持久记录恢复游标。 */
-        if (record.sequence > accepted[record.mailbox])
-            accepted[record.mailbox] = record.sequence;
+        if (s_slotScratch->sequence > accepted[s_slotScratch->mailbox])
+            accepted[s_slotScratch->mailbox] = s_slotScratch->sequence;
     }
     for (uint8_t slot = 0; slot < SYS_MAILBOX_CAPACITY; ++slot)
     {
-        StoredMailboxMessage record = {};
         bool legacy = false;
-        const esp_err_t error = ReadSlot(handle, slot, &record, &legacy);
+        const esp_err_t error = ReadSlot(handle, slot, s_slotScratch, &legacy);
         if (error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND)
         {
             nvs_close(handle);
             return false;
         }
-        if (legacy && WriteSlot(handle, slot, &record) != ESP_OK)
+        if (legacy && WriteSlot(handle, slot, s_slotScratch) != ESP_OK)
         {
             nvs_close(handle);
             return false;
@@ -456,7 +595,8 @@ bool SysMailbox_Init()
     s_storageReady = true;
     s_queuedSequence = 0;
     s_receiveOrder = receive_order;
-    Serial.printf("[设备信箱] 双信箱已就绪：本地待处理=%u，私人序号=%llu，广播序号=%llu，容量=%u。\n",
+    Serial.printf("[设备信箱] 双信箱已就绪（schema v%u）：本地待处理=%u，私人序号=%llu，广播序号=%llu，容量=%u。\n",
+                  static_cast<unsigned>(kSchemaVersion),
                   static_cast<unsigned>(s_instantPendingCount + s_scheduledPendingCount),
                   static_cast<unsigned long long>(accepted[0]),
                   static_cast<unsigned long long>(accepted[1]),
@@ -466,16 +606,19 @@ bool SysMailbox_Init()
 
 SysMailboxAcceptResult SysMailbox_Accept(const SysMailboxIncomingMessage &message)
 {
-    const size_t content_length = strnlen(message.content, sizeof(message.content));
-    if (!s_storageReady || !s_mutex)
+    const size_t text_length = strnlen(message.text, sizeof(message.text));
+    if (!s_storageReady || !s_mutex || !s_slotScratch || !s_selectedScratch)
         return SysMailboxAcceptResult::StorageUnavailable;
     if (!IsMailboxValid(message.mailbox) || message.sequence == 0 ||
         message.type > SysMailboxMessageType::ScheduledText ||
+        (message.flags & ~kValidFlagsMask) != 0 ||
+        !IsAudioValid(message.audio) ||
         !IsNullTerminated(message.message_id, sizeof(message.message_id)) ||
         !IsNullTerminated(message.sender_public_id, sizeof(message.sender_public_id)) ||
         !IsNullTerminated(message.sender_alias, sizeof(message.sender_alias)) ||
+        !IsTitleValid(message.title, sizeof(message.title)) ||
         message.message_id[0] == '\0' || message.sender_public_id[0] == '\0' ||
-        content_length == 0 || content_length > SYS_MAILBOX_CONTENT_MAX ||
+        text_length == 0 || text_length > SYS_MAILBOX_CONTENT_MAX ||
         (message.type == SysMailboxMessageType::ScheduledText && message.trigger_epoch <= 0))
         return SysMailboxAcceptResult::InvalidMessage;
 
@@ -497,8 +640,7 @@ SysMailboxAcceptResult SysMailbox_Accept(const SysMailboxIncomingMessage &messag
     uint64_t existing_order = 0;
     for (uint8_t slot = 0; slot < SYS_MAILBOX_CAPACITY; ++slot)
     {
-        StoredMailboxMessage existing = {};
-        const esp_err_t error = ReadSlot(handle, slot, &existing);
+        const esp_err_t error = ReadSlot(handle, slot, s_slotScratch);
         if (error == ESP_ERR_NVS_NOT_FOUND)
         {
             if (free_slot < 0)
@@ -510,19 +652,19 @@ SysMailboxAcceptResult SysMailbox_Accept(const SysMailboxIncomingMessage &messag
             nvs_close(handle);
             return SysMailboxAcceptResult::StorageUnavailable;
         }
-        if (existing.mailbox == static_cast<uint8_t>(message.mailbox))
+        if (s_slotScratch->mailbox == static_cast<uint8_t>(message.mailbox))
         {
             ++channel_count;
-            if (existing.sequence == message.sequence)
+            if (s_slotScratch->sequence == message.sequence)
             {
                 // 上次游标提交失败时修复同一槽位，不能为同一封消息再占一个槽。
-                if (strcmp(existing.message_id, message.message_id) != 0)
+                if (strcmp(s_slotScratch->message_id, message.message_id) != 0)
                 {
                     nvs_close(handle);
                     return SysMailboxAcceptResult::InvalidMessage;
                 }
                 existing_slot = slot;
-                existing_order = existing.receive_order;
+                existing_order = s_slotScratch->receive_order;
             }
         }
     }
@@ -537,7 +679,8 @@ SysMailboxAcceptResult SysMailbox_Accept(const SysMailboxIncomingMessage &messag
         return SysMailboxAcceptResult::StorageUnavailable;
     }
 
-    StoredMailboxMessage record = {};
+    StoredMailboxMessage &record = *s_selectedScratch;
+    memset(&record, 0, sizeof(record));
     record.magic = kRecordMagic;
     record.schema_version = kSchemaVersion;
     record.record_size = sizeof(StoredMailboxMessage);
@@ -545,12 +688,16 @@ SysMailboxAcceptResult SysMailbox_Accept(const SysMailboxIncomingMessage &messag
     record.type = static_cast<uint8_t>(message.type);
     record.mailbox = static_cast<uint8_t>(message.mailbox);
     record.receive_order = existing_slot >= 0 ? existing_order : s_receiveOrder + 1;
-    record.font_color = message.font_color;
+    record.color = (message.flags & PRESCRIPT_HAS_COLOR) ? message.color : 0x07FF;
+    record.audio = static_cast<uint8_t>(message.audio);
+    record.flags = message.flags;
     record.trigger_epoch = message.trigger_epoch;
     strlcpy(record.message_id, message.message_id, sizeof(record.message_id));
     strlcpy(record.sender_public_id, message.sender_public_id, sizeof(record.sender_public_id));
     strlcpy(record.sender_alias, message.sender_alias, sizeof(record.sender_alias));
-    strlcpy(record.content, message.content, sizeof(record.content));
+    if (message.flags & PRESCRIPT_HAS_TITLE)
+        strlcpy(record.title, message.title, sizeof(record.title));
+    strlcpy(record.text, message.text, sizeof(record.text));
 
     esp_err_t error = WriteSlot(handle, static_cast<uint8_t>(existing_slot >= 0 ? existing_slot : free_slot), &record);
     if (error == ESP_OK)
@@ -606,7 +753,7 @@ bool SysMailbox_ReconcileServerAcknowledged(SysMailboxKind mailbox, uint64_t ser
     if (!s_storageReady || server_sequence == 0)
         return s_storageReady;
     ScopedLock lock;
-    if (!lock.locked())
+    if (!lock.locked() || !s_slotScratch)
         return false;
     const size_t channel = static_cast<size_t>(mailbox);
     if (server_sequence <= s_acceptedSequence[channel])
@@ -616,19 +763,14 @@ bool SysMailbox_ReconcileServerAcknowledged(SysMailboxKind mailbox, uint64_t ser
     if (nvs_open_from_partition(kPartitionLabel, kNamespace, NVS_READWRITE, &handle) != ESP_OK)
         return false;
 
-    /*
-     * 账号下的另一客户端也可能推进服务端游标，并且服务器不会再次返回这些消息。因此服务端游标
-     * 领先时，继续停在旧本地游标只会让下一封消息永久触发 SequenceGap。这里先完整校验现有
-     * 槽位仍属于旧本地连续区间，然后仅推进接收基线；槽位本身继续等待提醒系统正常展示和删除。
-     */
     for (uint8_t slot = 0; slot < SYS_MAILBOX_CAPACITY; ++slot)
     {
-        StoredMailboxMessage record = {};
-        const esp_err_t error = ReadSlot(handle, slot, &record);
+        const esp_err_t error = ReadSlot(handle, slot, s_slotScratch);
         if (error == ESP_ERR_NVS_NOT_FOUND)
             continue;
         if (error != ESP_OK ||
-            (record.mailbox == static_cast<uint8_t>(mailbox) && record.sequence > s_acceptedSequence[channel]))
+            (s_slotScratch->mailbox == static_cast<uint8_t>(mailbox) &&
+             s_slotScratch->sequence > s_acceptedSequence[channel]))
         {
             nvs_close(handle);
             return false;
@@ -665,24 +807,27 @@ void SysMailbox_Update()
         SysMailbox_ProcessDueScheduled(snapshot.epoch);
         return;
     }
-    if (s_instantPendingCount == 0)
+    if (s_instantPendingCount == 0 || !s_selectedScratch)
         return;
-    StoredMailboxMessage message = {};
-    if (!FindNextInstant(message))
-        return;
-    PrescriptContentView content(message.content); content.color=message.font_color;
-    DeliveryOptions options; options.mailbox_sequence=message.sequence;
-    options.mailbox=static_cast<SysMailboxKind>(message.mailbox);
-    if (SysReminder_Submit(PrescriptRequest::Direct(content),options).ok())
     {
-        s_queuedSequence = message.sequence;
-        s_queuedMailbox = static_cast<SysMailboxKind>(message.mailbox);
+        ScopedLock lock;
+        if (!lock.locked() || !FindNextInstantLocked(*s_selectedScratch))
+            return;
+    }
+    const PrescriptContentView content = BuildContentView(*s_selectedScratch);
+    DeliveryOptions options;
+    options.mailbox_sequence = s_selectedScratch->sequence;
+    options.mailbox = static_cast<SysMailboxKind>(s_selectedScratch->mailbox);
+    if (SysReminder_Submit(PrescriptRequest::Direct(content), options).ok())
+    {
+        s_queuedSequence = s_selectedScratch->sequence;
+        s_queuedMailbox = static_cast<SysMailboxKind>(s_selectedScratch->mailbox);
     }
 }
 
 size_t SysMailbox_CopyScheduledEvents(SysMailboxScheduledEvent *output, size_t capacity)
 {
-    if (!s_storageReady || !output || capacity == 0)
+    if (!s_storageReady || !output || capacity == 0 || !s_slotScratch)
         return 0;
     ScopedLock lock;
     if (!lock.locked())
@@ -693,8 +838,7 @@ size_t SysMailbox_CopyScheduledEvents(SysMailboxScheduledEvent *output, size_t c
     size_t count = 0;
     for (uint8_t slot = 0; slot < SYS_MAILBOX_CAPACITY && count < capacity; ++slot)
     {
-        StoredMailboxMessage record = {};
-        const esp_err_t error = ReadSlot(handle, slot, &record);
+        const esp_err_t error = ReadSlot(handle, slot, s_slotScratch);
         if (error == ESP_ERR_NVS_NOT_FOUND)
             continue;
         if (error != ESP_OK)
@@ -702,12 +846,12 @@ size_t SysMailbox_CopyScheduledEvents(SysMailboxScheduledEvent *output, size_t c
             count = 0;
             break;
         }
-        if (record.type != static_cast<uint8_t>(SysMailboxMessageType::ScheduledText))
+        if (s_slotScratch->type != static_cast<uint8_t>(SysMailboxMessageType::ScheduledText))
             continue;
         output[count].slot = slot;
-        output[count].sequence = record.sequence;
-        output[count].mailbox = static_cast<SysMailboxKind>(record.mailbox);
-        output[count].trigger_epoch = static_cast<time_t>(record.trigger_epoch);
+        output[count].sequence = s_slotScratch->sequence;
+        output[count].mailbox = static_cast<SysMailboxKind>(s_slotScratch->mailbox);
+        output[count].trigger_epoch = static_cast<time_t>(s_slotScratch->trigger_epoch);
         ++count;
     }
     nvs_close(handle);
@@ -716,27 +860,31 @@ size_t SysMailbox_CopyScheduledEvents(SysMailboxScheduledEvent *output, size_t c
 
 bool SysMailbox_HasDueScheduled(time_t now)
 {
-    StoredMailboxMessage message = {};
-    return s_storageReady && s_scheduledPendingCount > 0 &&
-           s_nextScheduledEpoch > 0 && s_nextScheduledEpoch <= static_cast<int64_t>(now) &&
-           FindNextDueScheduled(now, message);
+    if (!s_storageReady || s_scheduledPendingCount == 0 || !s_selectedScratch ||
+        s_nextScheduledEpoch <= 0 || s_nextScheduledEpoch > static_cast<int64_t>(now))
+        return false;
+    ScopedLock lock;
+    return lock.locked() && FindNextDueScheduledLocked(now, *s_selectedScratch);
 }
 
 bool SysMailbox_ProcessDueScheduled(time_t now)
 {
-    if (!s_storageReady || s_queuedSequence != 0 || s_scheduledPendingCount == 0 ||
+    if (!s_storageReady || s_queuedSequence != 0 || s_scheduledPendingCount == 0 || !s_selectedScratch ||
         s_nextScheduledEpoch <= 0 || s_nextScheduledEpoch > static_cast<int64_t>(now))
         return false;
-    StoredMailboxMessage message = {};
-    if (!FindNextDueScheduled(now, message))
+    {
+        ScopedLock lock;
+        if (!lock.locked() || !FindNextDueScheduledLocked(now, *s_selectedScratch))
+            return false;
+    }
+    const PrescriptContentView content = BuildContentView(*s_selectedScratch);
+    DeliveryOptions options;
+    options.mailbox_sequence = s_selectedScratch->sequence;
+    options.mailbox = static_cast<SysMailboxKind>(s_selectedScratch->mailbox);
+    if (!SysReminder_Submit(PrescriptRequest::Direct(content), options).ok())
         return false;
-    PrescriptContentView content(message.content); content.color=message.font_color;
-    DeliveryOptions options; options.mailbox_sequence=message.sequence;
-    options.mailbox=static_cast<SysMailboxKind>(message.mailbox);
-    if (!SysReminder_Submit(PrescriptRequest::Direct(content),options).ok())
-        return false;
-    s_queuedSequence = message.sequence;
-    s_queuedMailbox = static_cast<SysMailboxKind>(message.mailbox);
+    s_queuedSequence = s_selectedScratch->sequence;
+    s_queuedMailbox = static_cast<SysMailboxKind>(s_selectedScratch->mailbox);
     SysCalendar_NotifyDataChanged();
     return true;
 }

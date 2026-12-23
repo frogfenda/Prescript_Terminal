@@ -7,6 +7,7 @@
 Reset()/Begin() 恢复。FIFO 状态读取遵循手册语义，读取 STATUS2 会清除 overrun latched 位。
 */
 #include "bsp/bsp_imu_lsm6dsv.h"
+#include "bsp/bsp_board.h"
 #include "bsp/bsp_pins.h"
 
 namespace
@@ -73,6 +74,8 @@ namespace
     {
         if (!s_wire || address == 0)
             return false;
+        if (s_wire == &Wire1)
+            return BSP::Board::Wire1Probe(address);
         s_wire->beginTransmission(address);
         return s_wire->endTransmission() == 0;
     }
@@ -81,6 +84,8 @@ namespace
     {
         if (!s_wire || address == 0 || !data || len == 0)
             return false;
+        if (s_wire == &Wire1)
+            return BSP::Board::Wire1ReadRegs(address, reg, data, len);
 
         s_wire->beginTransmission(address);
         s_wire->write(reg);
@@ -109,6 +114,8 @@ namespace
     {
         if (!s_wire || s_address == 0 || !data || len == 0)
             return false;
+        if (s_wire == &Wire1)
+            return BSP::Board::Wire1WriteRegs(s_address, reg, data, len);
         s_wire->beginTransmission(s_address);
         s_wire->write(reg);
         for (size_t index = 0; index < len; ++index)
@@ -407,10 +414,8 @@ namespace BSP::Lsm6dsv
 
         if (s_wire == &Wire1)
         {
-            // IMU 与 RTC/TM6605 共用总线，沿用 100 kHz 和 20 ms 超时，避免改变其他 BSP 的时序假设。
-            s_wire->begin(Pins::I2C_SDA, Pins::I2C_SCL);
-            s_wire->setClock(100000);
-            s_wire->setTimeOut(20);
+            // 统一复用板级 Wire1 初始化与 6.55ms 硬件超时，避免重复 setClock 把超时改回 53.7s。
+            BSP::Board::EnsureWire1();
         }
 
         bool any_ack = false;

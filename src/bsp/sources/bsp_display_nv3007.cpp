@@ -6,6 +6,7 @@
 
 #include <initializer_list>
 #include <string.h>
+#include <esp_heap_caps.h>
 #include "driver/spi_master.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -36,12 +37,14 @@ namespace
     using namespace BSP::DisplayNv3007;
 
     static constexpr spi_host_device_t LCD_HOST = SPI2_HOST;
-    static constexpr uint16_t LCD_TX_ROWS = 64;
+    // 16 行双缓冲（每块 5,376 B，合计 10.5 KiB）既与 16×16 缓存友好转置对齐，又比旧 64 行省下 32 KiB 内部 DRAM。
+    // 动态申请 MALLOC_CAP_DMA，避免 DRAM_ATTR 静态数组把全零缓冲同时塞进 Flash(.dram0.data) 与内部 DRAM。
+    static constexpr uint16_t LCD_TX_ROWS = 16;
     static constexpr uint8_t LCD_TX_BUFFER_COUNT = 2;
     static constexpr size_t LCD_TX_CHUNK_BYTES = (size_t)PANEL_WIDTH * LCD_TX_ROWS * 2;
     static constexpr uint32_t LCD_DEFAULT_PERIOD_US = 16667;
 
-    static DRAM_ATTR uint8_t s_txChunk[LCD_TX_BUFFER_COUNT][LCD_TX_CHUNK_BYTES];
+    static uint8_t *s_txChunk[LCD_TX_BUFFER_COUNT] = {};
 
     static volatile uint32_t s_teIsrCount = 0;
     static volatile uint32_t s_teLastIsrUs = 0;
@@ -59,6 +62,22 @@ namespace
         {
             if (ready_)
                 return true;
+
+            for (uint8_t i = 0; i < LCD_TX_BUFFER_COUNT; ++i)
+            {
+                if (!s_txChunk[i])
+                {
+                    s_txChunk[i] = static_cast<uint8_t *>(
+                        heap_caps_malloc(LCD_TX_CHUNK_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                }
+                if (!s_txChunk[i])
+                {
+                    lastErr_ = ESP_ERR_NO_MEM;
+                    Serial.printf("[BSP][显示] DMA 推屏缓冲申请失败：需要 %u 字节。\n",
+                                  static_cast<unsigned>(LCD_TX_CHUNK_BYTES));
+                    return false;
+                }
+            }
 
             pinMode(BSP::Pins::LCD_CS, OUTPUT);
             digitalWrite(BSP::Pins::LCD_CS, HIGH);
@@ -384,8 +403,8 @@ namespace
 
         bool writePhysicalImage(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint16_t *pixels, uint16_t srcStride, bool sourceByteSwapped)
         {
-            if (!WaitTearEffectPhase())
-                return false;
+            // TE 等待超时时不丢弃本帧，避免偶发调度抖动造成整帧缺失与画面停顿。
+            (void)WaitTearEffectPhase();
 
             if (!setWindow(x, y, (uint16_t)(x + w - 1), (uint16_t)(y + h - 1)))
                 return fail();
@@ -457,8 +476,7 @@ namespace
                 return writeRotatedImage270(logicalX, logicalY, srcW, srcH, pixels, srcStride, sourceByteSwapped,
                                             physX, physY, physW, physH);
 
-            if (!WaitTearEffectPhase())
-                return false;
+            (void)WaitTearEffectPhase();
 
             if (!setWindow(physX, physY, (uint16_t)(physX + physW - 1), (uint16_t)(physY + physH - 1)))
                 return fail();
@@ -545,8 +563,7 @@ namespace
                                   uint16_t physW,
                                   uint16_t physH)
         {
-            if (!WaitTearEffectPhase())
-                return false;
+            (void)WaitTearEffectPhase();
 
             if (!setWindow(physX, physY, (uint16_t)(physX + physW - 1), (uint16_t)(physY + physH - 1)))
                 return fail();
@@ -568,41 +585,67 @@ namespace
                     break;
                 }
 
-                for (uint16_t localY = 0; localY < rows; ++localY)
-                {
-                    int32_t py = (int32_t)physY + row + localY;
-                    int32_t sx = py - logicalX;
-                    int32_t sy = (int32_t)PANEL_WIDTH - 1 - physX - logicalY;
-                    uint8_t *out = s_txChunk[bufferIndex] + (size_t)localY * physW * 2;
+                /*
+                 * 缓存友好分块转置：textSprite 位于 PSRAM，按逻辑行顺序连续读取 rows(≤16) 个像素
+                 * （最多 32 字节 = 1 条 L1 Cache Line），再写入内部 SRAM DMA 缓冲。
+                 * 相比逐像素跨 srcStride(856B) 列读取，PSRAM 读流量降低约 16 倍，避免与 Core 0 联网/TLS 争抢总线。
+                 */
+                uint16_t *out16 = reinterpret_cast<uint16_t *>(s_txChunk[bufferIndex]);
+                const int32_t sxBase = (int32_t)physY + row - logicalX;
+                const bool allSxValid = (sxBase >= 0 && sxBase + (int32_t)rows <= (int32_t)srcW);
+                int32_t sy = (int32_t)PANEL_WIDTH - 1 - physX - logicalY;
 
-                    if (sx < 0 || sx >= srcW)
+                for (uint16_t col = 0; col < physW; ++col, --sy)
+                {
+                    uint16_t *dst = out16 + col;
+                    if (sy < 0 || sy >= srcH)
                     {
-                        memset(out, 0, (size_t)physW * 2);
+                        for (uint16_t localY = 0; localY < rows; ++localY)
+                        {
+                            *dst = 0x0000;
+                            dst += physW;
+                        }
                         continue;
                     }
 
-                    for (uint16_t col = 0; col < physW; ++col, --sy)
+                    const uint16_t *srcRow = pixels + (size_t)sy * srcStride;
+                    if (allSxValid)
                     {
-                        uint16_t color = 0x0000;
-                        if (sy >= 0 && sy < srcH)
-                            color = pixels[(size_t)sy * srcStride + sx];
-
+                        const uint16_t *src = srcRow + sxBase;
                         if (sourceByteSwapped)
                         {
-                            *out++ = (uint8_t)(color & 0xFF);
-                            *out++ = (uint8_t)(color >> 8);
+                            for (uint16_t localY = 0; localY < rows; ++localY)
+                            {
+                                *dst = src[localY];
+                                dst += physW;
+                            }
                         }
                         else
                         {
-                            *out++ = (uint8_t)(color >> 8);
-                            *out++ = (uint8_t)(color & 0xFF);
+                            for (uint16_t localY = 0; localY < rows; ++localY)
+                            {
+                                const uint16_t color = src[localY];
+                                *dst = (uint16_t)((color >> 8) | (color << 8));
+                                dst += physW;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (uint16_t localY = 0; localY < rows; ++localY)
+                        {
+                            const int32_t sx = sxBase + (int32_t)localY;
+                            uint16_t color = 0x0000;
+                            if (sx >= 0 && sx < srcW)
+                                color = srcRow[sx];
+                            *dst = sourceByteSwapped ? color : (uint16_t)((color >> 8) | (color << 8));
+                            dst += physW;
                         }
                     }
                 }
 
                 ok = queueRamBuffer(queue, (uint8_t)bufferIndex, (size_t)rows * physW * 2, SPI_TRANS_MODE_QIO);
                 row += rows;
-                taskYIELD();
             }
             if (!flushRamQueue(queue))
                 ok = false;
@@ -622,8 +665,7 @@ namespace
                                  uint16_t physW,
                                  uint16_t physH)
         {
-            if (!WaitTearEffectPhase())
-                return false;
+            (void)WaitTearEffectPhase();
 
             if (!setWindow(physX, physY, (uint16_t)(physX + physW - 1), (uint16_t)(physY + physH - 1)))
                 return fail();
@@ -645,48 +687,64 @@ namespace
                     break;
                 }
 
-                for (uint16_t localY = 0; localY < rows; ++localY)
-                {
-                    int32_t py = (int32_t)physY + row + localY;
-                    int32_t sx = (int32_t)PANEL_HEIGHT - 1 - py - logicalX;
-                    int32_t sy = (int32_t)physX - logicalY;
-                    uint8_t *out = s_txChunk[bufferIndex] + (size_t)localY * physW * 2;
+                // 与 270 度路径一致：按逻辑行顺序连续读取相邻列，避免 PSRAM 跨步列访问。
+                uint16_t *out16 = reinterpret_cast<uint16_t *>(s_txChunk[bufferIndex]);
+                const int32_t sxTop = (int32_t)PANEL_HEIGHT - 1 - ((int32_t)physY + row) - logicalX;
+                const int32_t sxLow = sxTop - (int32_t)(rows - 1);
+                const bool allSxValid = (sxLow >= 0 && sxTop < (int32_t)srcW);
+                int32_t sy = (int32_t)physX - logicalY;
 
-                    if (sx < 0 || sx >= srcW)
+                for (uint16_t col = 0; col < physW; ++col, ++sy)
+                {
+                    uint16_t *dst = out16 + col;
+                    if (sy < 0 || sy >= srcH)
                     {
-                        memset(out, 0, (size_t)physW * 2);
+                        for (uint16_t localY = 0; localY < rows; ++localY)
+                        {
+                            *dst = 0x0000;
+                            dst += physW;
+                        }
                         continue;
                     }
 
-                    int32_t srcStartY = sy;
-                    if (srcStartY < 0 || srcStartY >= srcH)
-                        srcStartY = 0;
-                    const uint16_t *src = pixels + (size_t)srcStartY * srcStride + sx;
-                    for (uint16_t col = 0; col < physW; ++col, ++sy)
+                    const uint16_t *srcRow = pixels + (size_t)sy * srcStride;
+                    if (allSxValid)
                     {
-                        uint16_t color = 0x0000;
-                        if (sy >= 0 && sy < srcH)
-                        {
-                            color = *src;
-                            src += srcStride;
-                        }
-
+                        const uint16_t *src = srcRow + sxTop;
                         if (sourceByteSwapped)
                         {
-                            *out++ = (uint8_t)(color & 0xFF);
-                            *out++ = (uint8_t)(color >> 8);
+                            for (uint16_t localY = 0; localY < rows; ++localY)
+                            {
+                                *dst = *src--;
+                                dst += physW;
+                            }
                         }
                         else
                         {
-                            *out++ = (uint8_t)(color >> 8);
-                            *out++ = (uint8_t)(color & 0xFF);
+                            for (uint16_t localY = 0; localY < rows; ++localY)
+                            {
+                                const uint16_t color = *src--;
+                                *dst = (uint16_t)((color >> 8) | (color << 8));
+                                dst += physW;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (uint16_t localY = 0; localY < rows; ++localY)
+                        {
+                            const int32_t sx = sxTop - (int32_t)localY;
+                            uint16_t color = 0x0000;
+                            if (sx >= 0 && sx < srcW)
+                                color = srcRow[sx];
+                            *dst = sourceByteSwapped ? color : (uint16_t)((color >> 8) | (color << 8));
+                            dst += physW;
                         }
                     }
                 }
 
                 ok = queueRamBuffer(queue, (uint8_t)bufferIndex, (size_t)rows * physW * 2, SPI_TRANS_MODE_QIO);
                 row += rows;
-                taskYIELD();
             }
             if (!flushRamQueue(queue))
                 ok = false;
@@ -1074,10 +1132,15 @@ namespace BSP::DisplayNv3007
         }
 
         uint32_t startMs = millis();
+        uint32_t periodUs = s_tePeriodUs;
+        if (periodUs < 8000 || periodUs > 30000)
+            periodUs = LCD_DEFAULT_PERIOD_US;
+
         for (;;)
         {
             uint32_t waitUs = tePhaseWaitUs();
-            if (waitUs <= 120)
+            // 允许相位前后保留安全容差（提前 250us 或稍晚 700us 内），防止微秒级抖动错过窗口导致白等一整帧 16.6ms。
+            if (waitUs <= 250 || waitUs >= periodUs - 700)
                 break;
 
             if (millis() - startMs > timeoutMs)
@@ -1086,10 +1149,10 @@ namespace BSP::DisplayNv3007
                 return false;
             }
 
-            if (waitUs > 2000)
-                vTaskDelay(pdMS_TO_TICKS((waitUs - 800) / 1000));
+            if (waitUs > 2200)
+                vTaskDelay(pdMS_TO_TICKS((waitUs - 1000) / 1000));
             else
-                delayMicroseconds(waitUs - 100);
+                delayMicroseconds(waitUs - 150);
         }
 
         ++s_teWaitCount;

@@ -4,6 +4,7 @@
 0x1A～0x1D为只写，因此初始化只以产品ID、OTP完成位和全部写事务应答作为配置成立条件。
 */
 #include "bsp/bsp_mag_mmc5603.h"
+#include "bsp/bsp_board.h"
 
 namespace
 {
@@ -58,6 +59,8 @@ namespace
     {
         if (!s_wire || address == 0)
             return false;
+        if (s_wire == &Wire1)
+            return BSP::Board::Wire1Probe(address);
         s_wire->beginTransmission(address);
         return s_wire->endTransmission() == 0;
     }
@@ -66,6 +69,8 @@ namespace
     {
         if (!s_wire || address == 0 || !data || length == 0)
             return false;
+        if (s_wire == &Wire1)
+            return BSP::Board::Wire1ReadRegs(address, reg, data, length);
         s_wire->beginTransmission(address);
         s_wire->write(reg);
         if (s_wire->endTransmission(false) != 0)
@@ -91,6 +96,8 @@ namespace
     {
         if (!s_wire || s_address == 0)
             return false;
+        if (s_wire == &Wire1)
+            return BSP::Board::Wire1WriteRegs(s_address, reg, &value, 1);
         s_wire->beginTransmission(s_address);
         s_wire->write(reg);
         s_wire->write(value);
@@ -184,6 +191,8 @@ namespace BSP::Mmc5603
             return Fail(Error::InvalidConfig, false);
         if (address != 0 && (address < FIRST_ADDRESS || address > LAST_ADDRESS))
             return Fail(Error::InvalidArgument, false);
+        if (s_wire == &Wire1)
+            BSP::Board::EnsureWire1();
 
         if (address != 0)
         {

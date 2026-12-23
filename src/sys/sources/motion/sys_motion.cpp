@@ -20,6 +20,8 @@ namespace
     static constexpr uint32_t POLL_INTERVAL_US = 8333;
     static constexpr uint32_t NOT_READY_RETRY_US = 300;
     static constexpr uint32_t RECOVERY_INTERVAL_MS = 1000;
+    static constexpr uint32_t RECOVERY_MAX_INTERVAL_MS = 30000;
+    static constexpr uint32_t STABLE_ONLINE_RESET_MS = 3000;
     // 120Hz 下约覆盖 333ms。主循环短时阻塞时保留完整动作相位，溢出则由上层安全复位。
     static constexpr uint8_t PENDING_SAMPLE_CAPACITY = 40;
     static constexpr SysMotionAcquisitionConfig ACQUISITION_CONFIG = {120, 16, 2000};
@@ -30,6 +32,8 @@ namespace
     bool s_has_sample = false;
     uint32_t s_next_poll_us = 0;
     uint32_t s_next_recovery_ms = 0;
+    uint32_t s_recovery_backoff_ms = RECOVERY_INTERVAL_MS;
+    uint32_t s_last_recovered_ms = 0;
     SysMotionSample s_latest = {};
     /*
      * 40帧待消费环用于吸收主循环短暂停顿，约占3.1 KiB。它不参与DMA或ISR，放入PSRAM可把
@@ -163,9 +167,13 @@ namespace
         }
 
         if (!ok)
+        {
+            s_recovery_backoff_ms = min(s_recovery_backoff_ms * 2U, RECOVERY_MAX_INTERVAL_MS);
             return false;
+        }
 
         s_available = true;
+        s_last_recovered_ms = millis();
         ResetPollSchedule();
         Serial.println("[运动] LSM6DSV 通信已恢复。");
         return true;
@@ -173,13 +181,19 @@ namespace
 
     void MarkOffline()
     {
+        const uint32_t now_ms = millis();
         if (s_available)
         {
             Serial.printf("[运动-警告] LSM6DSV 采样失败，稍后自动恢复：错误码=%u。\n",
                           (unsigned)BSP::Lsm6dsv::LastError());
+            // 恢复后极短时间内再次掉线视为总线持续异常，继续指数退避；稳定运行后再故障则回到初始 1s。
+            if (s_last_recovered_ms != 0 && (now_ms - s_last_recovered_ms) < STABLE_ONLINE_RESET_MS)
+                s_recovery_backoff_ms = min(s_recovery_backoff_ms * 2U, RECOVERY_MAX_INTERVAL_MS);
+            else
+                s_recovery_backoff_ms = RECOVERY_INTERVAL_MS;
         }
         s_available = false;
-        s_next_recovery_ms = millis() + RECOVERY_INTERVAL_MS;
+        s_next_recovery_ms = now_ms + s_recovery_backoff_ms;
     }
 }
 
@@ -191,6 +205,8 @@ bool SysMotion_Init()
     s_has_sample = false;
     s_next_poll_us = 0;
     s_next_recovery_ms = 0;
+    s_recovery_backoff_ms = RECOVERY_INTERVAL_MS;
+    s_last_recovered_ms = 0;
     s_latest = {};
     ClearPendingSamples();
 
@@ -198,11 +214,12 @@ bool SysMotion_Init()
     {
         Serial.printf("[运动-警告] LSM6DSV 初始化失败，运动功能暂不可用：错误码=%u。\n",
                       (unsigned)BSP::Lsm6dsv::LastError());
-        s_next_recovery_ms = millis() + RECOVERY_INTERVAL_MS;
+        s_next_recovery_ms = millis() + s_recovery_backoff_ms;
         return false;
     }
 
     s_available = true;
+    s_last_recovered_ms = millis();
     ResetPollSchedule();
     Serial.println("[运动] LSM6DSV 已初始化：120 Hz，±16 g，±2000 dps。");
     return true;
@@ -232,8 +249,8 @@ bool SysMotion_Update()
         if ((int32_t)(now_ms - s_next_recovery_ms) < 0)
             return false;
 
-        s_next_recovery_ms = now_ms + RECOVERY_INTERVAL_MS;
-        RecoverSensor();
+        if (!RecoverSensor())
+            s_next_recovery_ms = millis() + s_recovery_backoff_ms;
         return false;
     }
 
@@ -332,6 +349,7 @@ bool SysMotion_Wakeup()
     if (!s_available)
     {
         // 唤醒路径不阻塞重试离线设备；下一次主循环立即进入统一恢复流程。
+        s_recovery_backoff_ms = RECOVERY_INTERVAL_MS;
         s_next_recovery_ms = millis();
         return false;
     }

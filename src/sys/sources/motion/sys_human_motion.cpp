@@ -6,7 +6,9 @@
 #include "sys/motion/sys_human_motion.h"
 
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 #include <math.h>
+#include <new>
 
 #include "sys/motion/sys_mag.h"
 #include "sys/motion/sys_motion.h"
@@ -17,12 +19,30 @@ namespace SysHumanMotion
     {
         constexpr float DEG_TO_RAD_F = 0.0174532925f;
 
-        SysHumanFrame::Tracker s_base_tracker;
-        SysMagHeading::Constraint s_heading_constraint;
-        SysMagAidedOrientation::Tracker s_magnetic_tracker;
-        Snapshot s_snapshot;
+        // 仅在双蛇杖/漂移调试显式请求对齐时才启用人体姿态追踪，把约 2.7 KiB 状态惰性放进 PSRAM。
+        struct RuntimeState
+        {
+            SysHumanFrame::Tracker base_tracker;
+            SysMagHeading::Constraint heading_constraint;
+            SysMagAidedOrientation::Tracker magnetic_tracker;
+            Snapshot snapshot;
+            uint32_t last_motion_sequence = 0;
+        };
+
+        RuntimeState *s_state = nullptr;
         bool s_started = false;
-        uint32_t s_last_motion_sequence = 0;
+
+        RuntimeState *EnsureState()
+        {
+            if (s_state)
+                return s_state;
+            void *mem = heap_caps_malloc_prefer(
+                sizeof(RuntimeState), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+            if (!mem)
+                return nullptr;
+            s_state = new (mem) RuntimeState();
+            return s_state;
+        }
 
         float VectorMagnitude(float x, float y, float z)
         {
@@ -68,15 +88,20 @@ namespace SysHumanMotion
 
         void ResetOwnedState(bool alignment_active)
         {
-            s_base_tracker.Begin();
-            s_heading_constraint.Begin();
-            s_magnetic_tracker.Begin();
-            s_snapshot = {};
-            s_snapshot.alignment_active = alignment_active;
-            s_snapshot.base = s_base_tracker.GetSnapshot();
-            s_snapshot.magnetic_heading = s_heading_constraint.GetSnapshot();
-            s_snapshot.magnetic_orientation = s_magnetic_tracker.GetSnapshot();
-            s_last_motion_sequence = 0;
+            if (!alignment_active && !s_state)
+                return;
+            RuntimeState *state = EnsureState();
+            if (!state)
+                return;
+            state->base_tracker.Begin();
+            state->heading_constraint.Begin();
+            state->magnetic_tracker.Begin();
+            state->snapshot = {};
+            state->snapshot.alignment_active = alignment_active;
+            state->snapshot.base = state->base_tracker.GetSnapshot();
+            state->snapshot.magnetic_heading = state->heading_constraint.GetSnapshot();
+            state->snapshot.magnetic_orientation = state->magnetic_tracker.GetSnapshot();
+            state->last_motion_sequence = 0;
         }
     }
 
@@ -96,20 +121,21 @@ namespace SysHumanMotion
 
     bool Update()
     {
-        if (!s_started || !s_snapshot.alignment_active)
+        if (!s_started || !s_state || !s_state->snapshot.alignment_active)
             return false;
 
+        RuntimeState &state = *s_state;
         SysMotionSample motion = {};
-        if (!SysMotion_GetLatest(&motion) || motion.sequence == s_last_motion_sequence)
+        if (!SysMotion_GetLatest(&motion) || motion.sequence == state.last_motion_sequence)
             return false;
-        s_last_motion_sequence = motion.sequence;
-        s_snapshot.motion_sequence = motion.sequence;
-        s_snapshot.motion_timestamp_us = motion.timestamp_us;
+        state.last_motion_sequence = motion.sequence;
+        state.snapshot.motion_sequence = motion.sequence;
+        state.snapshot.motion_timestamp_us = motion.timestamp_us;
         /* 每个新序号先撤销逐帧有效性，只有本序号真的完成姿态更新后才重新发布，防止消费者
          * 把上一帧向量误配给当前SysMotionSample。 */
-        s_snapshot.absolute_linear_accel_valid = false;
-        s_snapshot.absolute_linear_accel_fresh = false;
-        s_snapshot.angular_velocity_valid = false;
+        state.snapshot.absolute_linear_accel_valid = false;
+        state.snapshot.absolute_linear_accel_fresh = false;
+        state.snapshot.angular_velocity_valid = false;
 
         SysHumanFrame::InputSample input = {};
         input.sequence = motion.sequence;
@@ -117,22 +143,22 @@ namespace SysHumanMotion
         input.accel_fresh = motion.accel_fresh;
         input.gyro_fresh = motion.gyro_fresh;
         input.body_imu = motion.body_imu;
-        const SysHumanFrame::Status previous_status = s_snapshot.base.status;
-        const bool base_updated = s_base_tracker.Update(input);
-        s_snapshot.base = s_base_tracker.GetSnapshot();
+        const SysHumanFrame::Status previous_status = state.snapshot.base.status;
+        const bool base_updated = state.base_tracker.Update(input);
+        state.snapshot.base = state.base_tracker.GetSnapshot();
 
         if (previous_status != SysHumanFrame::Status::Tracking &&
-            s_snapshot.base.status == SysHumanFrame::Status::Tracking)
+            state.snapshot.base.status == SysHumanFrame::Status::Tracking)
         {
             /* 每轮入口只输出一次，既能确认严格静止门已经通过，也能从三轴数值快速识别是否仍把
              * 摆放动作误当零偏；这是可长期保留的状态转换日志，不在正常采样循环持续刷屏。 */
             Serial.printf("[人体姿态] 入口对齐完成：陀螺零偏=[%+.3f,%+.3f,%+.3f]dps。\n",
-                          s_snapshot.base.gyro_bias_dps.x,
-                          s_snapshot.base.gyro_bias_dps.y,
-                          s_snapshot.base.gyro_bias_dps.z);
+                          state.snapshot.base.gyro_bias_dps.x,
+                          state.snapshot.base.gyro_bias_dps.y,
+                          state.snapshot.base.gyro_bias_dps.z);
         }
 
-        if (s_snapshot.base.status != SysHumanFrame::Status::Tracking)
+        if (state.snapshot.base.status != SysHumanFrame::Status::Tracking)
         {
             return true;
         }
@@ -143,23 +169,23 @@ namespace SysHumanMotion
         {
             return true;
         }
-        s_heading_constraint.PushOrientation(motion.timestamp_us,
-                                             s_snapshot.base.aided_orientation);
+        state.heading_constraint.PushOrientation(motion.timestamp_us,
+                                                 state.snapshot.base.aided_orientation);
 
         SysMagSample magnetic_sample = {};
         if (SysMag_GetLatest(&magnetic_sample))
         {
             /* micros()代表当前主循环年龄基准；地磁通常在同轮IMU之后采样，约束模块会等待下一帧
              * IMU补齐插值右边界，不会把正常的未来数百微秒误判为过期。 */
-            s_heading_constraint.Update(micros(),
-                                        s_snapshot.base.aided_orientation,
-                                        magnetic_sample);
+            state.heading_constraint.Update(micros(),
+                                            state.snapshot.base.aided_orientation,
+                                            magnetic_sample);
         }
-        s_snapshot.magnetic_heading = s_heading_constraint.GetSnapshot();
+        state.snapshot.magnetic_heading = state.heading_constraint.GetSnapshot();
 
-        const float corrected_gx = motion.body_imu.gxDps - s_snapshot.base.gyro_bias_dps.x;
-        const float corrected_gy = motion.body_imu.gyDps - s_snapshot.base.gyro_bias_dps.y;
-        const float corrected_gz = motion.body_imu.gzDps - s_snapshot.base.gyro_bias_dps.z;
+        const float corrected_gx = motion.body_imu.gxDps - state.snapshot.base.gyro_bias_dps.x;
+        const float corrected_gy = motion.body_imu.gyDps - state.snapshot.base.gyro_bias_dps.y;
+        const float corrected_gz = motion.body_imu.gzDps - state.snapshot.base.gyro_bias_dps.z;
         const float gyro_magnitude_dps = VectorMagnitude(corrected_gx,
                                                          corrected_gy,
                                                          corrected_gz);
@@ -167,35 +193,35 @@ namespace SysHumanMotion
                                                         motion.body_imu.ayG,
                                                         motion.body_imu.azG);
         const float accel_delta_g = fabsf(accel_magnitude_g - 1.0f);
-        s_magnetic_tracker.Update(motion.timestamp_us,
-                                  s_snapshot.base.aided_orientation,
-                                  gyro_magnitude_dps,
-                                  accel_delta_g,
-                                  s_snapshot.magnetic_heading);
-        s_snapshot.magnetic_orientation = s_magnetic_tracker.GetSnapshot();
+        state.magnetic_tracker.Update(motion.timestamp_us,
+                                      state.snapshot.base.aided_orientation,
+                                      gyro_magnitude_dps,
+                                      accel_delta_g,
+                                      state.snapshot.magnetic_heading);
+        state.snapshot.magnetic_orientation = state.magnetic_tracker.GetSnapshot();
 
-        if (s_snapshot.magnetic_orientation.orientation_valid)
+        if (state.snapshot.magnetic_orientation.orientation_valid)
         {
             const SysHumanFrame::Vector3 corrected_gyro_body = {
                 corrected_gx,
                 corrected_gy,
                 corrected_gz,
             };
-            s_snapshot.angular_velocity_human_dps = RotateBodyToHuman(
-                s_snapshot.magnetic_orientation.orientation,
+            state.snapshot.angular_velocity_human_dps = RotateBodyToHuman(
+                state.snapshot.magnetic_orientation.orientation,
                 corrected_gyro_body);
-            s_snapshot.angular_velocity_valid = motion.gyro_fresh;
+            state.snapshot.angular_velocity_valid = motion.gyro_fresh;
 
-            s_snapshot.absolute_linear_accel_human_g = ApplyMagneticYaw(
-                s_snapshot.base.linear_accel_human_g,
-                s_snapshot.magnetic_orientation.correction_deg);
-            s_snapshot.absolute_linear_accel_valid = true;
-            s_snapshot.absolute_linear_accel_fresh = motion.accel_fresh;
+            state.snapshot.absolute_linear_accel_human_g = ApplyMagneticYaw(
+                state.snapshot.base.linear_accel_human_g,
+                state.snapshot.magnetic_orientation.correction_deg);
+            state.snapshot.absolute_linear_accel_valid = true;
+            state.snapshot.absolute_linear_accel_fresh = motion.accel_fresh;
         }
         else
         {
-            s_snapshot.absolute_linear_accel_valid = false;
-            s_snapshot.angular_velocity_valid = false;
+            state.snapshot.absolute_linear_accel_valid = false;
+            state.snapshot.angular_velocity_valid = false;
         }
         return true;
     }
@@ -204,7 +230,7 @@ namespace SysHumanMotion
     {
         if (!out || !s_started)
             return false;
-        *out = s_snapshot;
+        *out = s_state ? s_state->snapshot : Snapshot{};
         return true;
     }
 }

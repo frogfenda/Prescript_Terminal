@@ -34,6 +34,13 @@ public:
     virtual int getMenuRenderCount() = 0;
     virtual const char *getMenuRenderTitle() = 0;
     virtual bool getMenuRenderLayout(int index, int max_width, UIMenuTextLayout &out) = 0;
+    // 可选零拷贝缓存接口：由 AppMenuBase 返回共享缓存只读指针，避免每帧在栈上复制 24 份 String。
+    virtual const UIMenuTextLayout *getMenuRenderLayoutCached(int index, int max_width)
+    {
+        (void)index;
+        (void)max_width;
+        return nullptr;
+    }
     virtual bool getMenuRenderItemEditParts(int index, const char **prefix,
                                             const char **anim_val, const char **suffix) = 0;
     virtual uint16_t getMenuRenderItemColor(int index) = 0;

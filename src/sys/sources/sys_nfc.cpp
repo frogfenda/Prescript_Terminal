@@ -23,7 +23,22 @@ namespace
     volatile bool s_sleepAck = false;
     volatile uint32_t s_nextRetryMs = 0;
 
+    enum PendingFeedback : uint8_t
+    {
+        kFeedbackNone = 0,
+        kFeedbackReadOk = 1,
+        kFeedbackReadError = 2,
+    };
+    uint8_t s_pendingFeedback = kFeedbackNone;
+
+    void postFeedback(PendingFeedback feedback)
+    {
+        __atomic_store_n(&s_pendingFeedback, static_cast<uint8_t>(feedback), __ATOMIC_RELEASE);
+    }
+
     constexpr uint32_t kOfflineRetryMs = 2500;
+    constexpr uint32_t kOfflineMaxRetryMs = 30000;
+    uint32_t s_offlineBackoffMs = kOfflineRetryMs;
     constexpr uint16_t kIdleHealthCheckLimit = 400; // 约 100 秒无卡后只读版本寄存器确认链路健康。
     constexpr uint8_t kCardErrorRecoverLimit = 3;
     constexpr size_t kMaxRawTextLength = 768;
@@ -87,14 +102,18 @@ namespace
         if (s_nfcTaskHandle != nullptr)
             return;
 
+        /*
+         * NFC 后台任务只独占 UART0 并通过自旋锁命令队列投递文本，移至 Core 0 优先级 1：
+         * 避免在 Core 1 高优抢占 UI 推屏、TE 同步窗口与 Wire1 传感器采样，同时将栈压缩到 4 KiB 归还内部 DRAM。
+         */
         const BaseType_t created = xTaskCreatePinnedToCore(
             nfcBackgroundTask,
             "nfc_task",
-            8192,
+            4096,
             nullptr,
-            5,
+            1,
             &s_nfcTaskHandle,
-            1);
+            0);
 
         if (created != pdPASS)
         {
@@ -273,7 +292,7 @@ namespace
                               (unsigned int)rawText.length());
             else
                 Serial.println("[NFC] 卡片数据区为空或没有可读文本。");
-            Feedback_PlayNfcReadError();
+            postFeedback(kFeedbackReadError);
             return false;
         }
 
@@ -295,10 +314,10 @@ namespace
 
         if (queued == 0)
         {
-            Feedback_PlayNfcReadError();
+            postFeedback(kFeedbackReadError);
             return false;
         }
-        Feedback_PlayNfcReadOk();
+        postFeedback(kFeedbackReadOk);
         // NFC 也可能承载 WiFi 密码等私密字段，运行日志只记录行数，不打印完整载荷。
         Serial.printf("[NFC] 已提取并入队 %d 行请求。\n", queued);
         clearHealthCounters();
@@ -351,9 +370,15 @@ namespace
                 if (timeReached(s_nextRetryMs))
                 {
                     if (reinitialize("后台离线重试", false))
+                    {
+                        s_offlineBackoffMs = kOfflineRetryMs;
                         Serial.println("[NFC] FM17550 已恢复，继续后台读卡。");
+                    }
                     else
-                        s_nextRetryMs = millis() + kOfflineRetryMs;
+                    {
+                        s_offlineBackoffMs = min(s_offlineBackoffMs * 2U, kOfflineMaxRetryMs);
+                        s_nextRetryMs = millis() + s_offlineBackoffMs;
+                    }
                 }
                 vTaskDelay(pdMS_TO_TICKS(200));
                 continue;
@@ -389,7 +414,7 @@ namespace
                 }
                 else
                 {
-                    Feedback_PlayNfcReadError();
+                    postFeedback(kFeedbackReadError);
                     noteCardReadError("MIFARE 连续块读取异常");
                 }
             }
@@ -405,7 +430,7 @@ namespace
             else
             {
                 Serial.printf("[NFC] 当前只迁移 MIFARE Classic 与 NTAG 文本卡，SAK=%02X 本轮不读取。\n", sak);
-                Feedback_PlayNfcReadError();
+                postFeedback(kFeedbackReadError);
             }
 
             waitForNextScan(validCommand ? 1500 : 500);
@@ -427,6 +452,8 @@ void SysNFC::begin()
 
 void SysNFC::triggerManualScan()
 {
+    s_offlineBackoffMs = kOfflineRetryMs;
+    s_nextRetryMs = millis();
     if (s_nfcTaskHandle != nullptr)
         xTaskNotifyGive(s_nfcTaskHandle);
     Serial.println("[NFC] 已请求立即扫描；后台常扫仍保持开启。");
@@ -453,6 +480,15 @@ int SysNfc_GetEmulationRemainingSeconds()
     return 0;
 }
 
+void SysNfc_Update()
+{
+    const uint8_t pending = __atomic_exchange_n(&s_pendingFeedback, kFeedbackNone, __ATOMIC_ACQ_REL);
+    if (pending == kFeedbackReadOk)
+        Feedback_PlayNfcReadOk();
+    else if (pending == kFeedbackReadError)
+        Feedback_PlayNfcReadError();
+}
+
 void SysNfc_Sleep()
 {
     s_sleepRequest = true;
@@ -475,6 +511,7 @@ void SysNfc_Wakeup()
     s_sleepAck = false;
     s_sleepRequest = false;
     s_nfcReady = false;
+    s_offlineBackoffMs = kOfflineRetryMs;
     s_nextRetryMs = millis();
     startTaskIfNeeded();
     Serial.println("[NFC] 已发送 UART 唤醒序列，后台将重新初始化 FM17550。");

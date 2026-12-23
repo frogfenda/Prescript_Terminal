@@ -109,17 +109,13 @@ void UIWheelMenuRenderer::draw(UIMenuRenderSource &menu, float v_pos,
                                     UITheme::Menu::ScrollBarWidth() - 18);
     const float curve_factor = UITheme::Menu::CurveFactor();
 
-    UIMenuTextLayout frame_layouts[24];
-    bool frame_layout_valid[24] = {};
+    // 优先直接借用 AppMenuBase 的共享排版缓存指针，避免每帧在栈上构造 24 份 UIMenuTextLayout 触发大量 String 拷贝/释放。
     auto frameLayout = [&](int index, UIMenuTextLayout &fallback) -> const UIMenuTextLayout * {
-        if (index >= 0 && index < 24 && frame_layout_valid[index])
-            return &frame_layouts[index];
-        UIMenuTextLayout *out = (index >= 0 && index < 24) ? &frame_layouts[index] : &fallback;
-        if (!menu.getMenuRenderLayout(index, text_max_w, *out))
-            *out = UIMenuTextLayout();
-        if (index >= 0 && index < 24)
-            frame_layout_valid[index] = true;
-        return out;
+        if (const UIMenuTextLayout *cached = menu.getMenuRenderLayoutCached(index, text_max_w))
+            return cached;
+        if (!menu.getMenuRenderLayout(index, text_max_w, fallback))
+            fallback = UIMenuTextLayout();
+        return &fallback;
     };
 
     const int display_selection = PositiveMod((int)roundf(v_pos), real_count);

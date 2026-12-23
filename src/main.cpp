@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_heap_caps.h>
 #include "sys/sys_config.h"
 #include "sys/sys_device_identity.h"
 #include "sys/sys_device_binding.h"
@@ -34,6 +35,13 @@
 void setup()
 {
     setCpuFrequencyMhz(PrescriptConst::CPU_RUNTIME_MHZ);
+
+    /*
+     * 开机第一时间启用 PSRAM 普通堆分流（>1 KiB 优先走 PSRAM），避免 LittleFS、FATFS、
+     * 配置、资源与协议栈初始化把本就紧张的内部 DRAM 吃空；显式要求 INTERNAL/DMA 的分配不受影响。
+     */
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) > 0)
+        heap_caps_malloc_extmem_enable(1024);
 
     const bool bootTestEnabled = SysBootTest::Enabled();
     SysUsbSession::BeginAndHandleBootMode(bootTestEnabled, SysBootTest::AllowsMscBoot());
@@ -146,6 +154,8 @@ void loop()
 
     /* 网络核只移交消息；主循环在这里按序持久化并把普通文本送入统一提醒队列。 */
     SysMailbox_Update();
+    /* 在 Core 1 消费 NFC 后台任务提交的读卡音震反馈，保持 Wire1 单写者边界。 */
+    SysNfc_Update();
 
     /*
      * 时间服务只在主循环消费网络结果和访问 RTC。

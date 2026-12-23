@@ -112,10 +112,24 @@ namespace UIGacha
         /** elapsed_ms 控制扫光/翻面，motion_ms 延续待抽晃动时钟，按下开始时镜面不会跳位。 */
         void Draw(uint32_t elapsed_ms, uint32_t motion_ms) const;
 
+        /** 页面退出时释放 ESP32 PSRAM 中的碎镜顶点几何，不在内部 DRAM 常驻 5.4 KiB。 */
+        void Release();
+
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+        ExtractionAnimation() = default;
+        ~ExtractionAnimation() { Release(); }
+        ExtractionAnimation(const ExtractionAnimation &) = delete;
+        ExtractionAnimation &operator=(const ExtractionAnimation &) = delete;
+#endif
+
     private:
         void DrawMirrorFrame(uint32_t elapsed_ms, uint32_t motion_ms, bool idle) const;
         void DrawBusFrame(uint32_t elapsed_ms, uint32_t motion_ms, bool idle) const;
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+        Detail::Shard *shards_ = nullptr;
+#else
         Detail::Shard shards_[PULL_COUNT] = {};
+#endif
         int width_ = 0, height_ = 0;
         AnimationStyle style_ = AnimationStyle::MirrorShards;
     };

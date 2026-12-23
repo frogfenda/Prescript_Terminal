@@ -43,7 +43,8 @@ namespace SysUsbMode
         uint16_t usbFirmwareVersion = 0x0102;
         uint32_t cdcBaud = 115200;
         size_t cdcRxBufferSize = 1024;
-        uint32_t cdcTxTimeoutMs = 20;
+        // 非阻塞机会式发送：避免主机串口繁忙或未读取时阻塞主循环 20~40ms，日志仍由环形缓冲兜底。
+        uint32_t cdcTxTimeoutMs = 0;
         const char *manufacturer = "Fogfenda";
         const char *productName = "Prescript Terminal";
         // 两种模式使用同一个芯片 MAC 序列号，确保 Windows 复用同一个设备实例。

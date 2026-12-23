@@ -6,6 +6,7 @@
 【并发约束】本项目在 Arduino 主任务中调用 RTC；Wire1 还与 TM6605 共用，单次事务必须短于手册要求的 1 秒。
 */
 #include "bsp/bsp_pcf8563.h"
+#include "bsp/bsp_board.h"
 #include "bsp/bsp_pins.h"
 
 namespace
@@ -105,6 +106,8 @@ namespace
     {
         if (!s_wire || !data || len == 0)
             return false;
+        if (s_wire == &Wire1)
+            return BSP::Board::Wire1ReadRegs(s_address, reg, data, len);
 
         s_wire->beginTransmission(s_address);
         s_wire->write(reg);
@@ -124,6 +127,8 @@ namespace
     {
         if (!s_wire || !data || len == 0)
             return false;
+        if (s_wire == &Wire1)
+            return BSP::Board::Wire1WriteRegs(s_address, reg, data, len);
 
         s_wire->beginTransmission(s_address);
         s_wire->write(reg);
@@ -187,11 +192,7 @@ namespace BSP::Pcf8563
         InitializeInterruptPin();
 
         if (s_wire == &Wire1)
-        {
-            s_wire->begin(Pins::I2C_SDA, Pins::I2C_SCL);
-            s_wire->setClock(100000);
-            s_wire->setTimeOut(20);
-        }
+            BSP::Board::EnsureWire1();
 
         s_initialized = true;
         if (!IsPresent())
@@ -227,6 +228,8 @@ namespace BSP::Pcf8563
     {
         if (!s_wire)
             return false;
+        if (s_wire == &Wire1)
+            return BSP::Board::Wire1Probe(s_address);
 
         s_wire->beginTransmission(s_address);
         return s_wire->endTransmission() == 0;

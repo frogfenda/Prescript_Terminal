@@ -6,6 +6,9 @@
 */
 #include "ui/ui_menu_ropes.h"
 #include "hal/hal.h"
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+#include <esp_heap_caps.h>
+#endif
 
 namespace
 {
@@ -25,10 +28,21 @@ void UIMenuRopes::draw(const UIMenuRopeAnchor *anchors, int count, float visual_
     constexpr int Steps = 12;
     constexpr int CachedSegments = 6;
     constexpr int CachedPoints = CachedSegments*Steps+1;
-    // 当前主菜单和编辑导轨都是九控制点。共享临时区，不在每个页面常驻一份，也不占用任务栈。
-    // 只缓存本次 draw 的曲线几何：种子、输入、遮挡顺序和每个像素的落点保持原算法。
+    // 当前主菜单和编辑导轨都是九控制点。ESP32 上惰性放进 PSRAM，省出 2.3 KiB 常驻内部 DRAM；
+    // 分配失败时安全退回逐层采样，不改变绘制结果。
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
+    static UIMenuRopeSample (*samples)[CachedPoints] = nullptr;
+    if (!samples && count-3 <= CachedSegments)
+    {
+        samples = reinterpret_cast<UIMenuRopeSample (*)[CachedPoints]>(
+            heap_caps_malloc_prefer(sizeof(UIMenuRopeSample) * 2 * CachedPoints, 2,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+    }
+    const bool cached = (samples != nullptr) && (count-3 <= CachedSegments);
+#else
     static UIMenuRopeSample samples[2][CachedPoints];
     const bool cached = count-3 <= CachedSegments;
+#endif
     if (cached)
         for (int strand=0; strand<2; ++strand)
             for (int segment=1; segment<count-2; ++segment)

@@ -1,26 +1,28 @@
 /*
 【模块职责】广播与私人收件共用 HTTP/JSON 实现，但独立注册、独立游标、独立跨核交接区。
-【执行顺序】内建注册表先注册广播再注册私人任务；每路每轮最多五封，不循环耗尽广播积压。
+【执行顺序】内建注册表先注册广播再注册私人任务；每路每轮最多三封，不循环耗尽广播积压。
 【线程边界】Core 0 校验完整响应后一次发布整批；main_update 在主循环可靠落盘，下一轮才 ACK。
-【生命周期】广播的 expires_at 是服务端领取期限，不擅自取消已落盘的未来定时消息。
+【统一格式】下行信封直接承载固件 PrescriptContent 字段（text/title/color/audio/apply_target/alert），
+          复用 SysPrescript::DecodeNewContent 口径并在 PSRAM 中解析 JSON。
 */
 #include "net/services/net_mailbox_receive.h"
 
 #include <ArduinoJson.h>
-#include <cctype>
 #include <cstring>
 #include <esp_heap_caps.h>
 #include <mutex>
 #include "net/net_auth_session.h"
 #include "net/net_task_registry.h"
+#include "sys/resources/sys_prescript.h"
 #include "sys/sys_mailbox.h"
-#include "sys/sys_protocol.h"
+#include "sys/sys_psram_json.h"
 
 namespace
 {
-    constexpr size_t kPullResponseLimit = 6144;
+    // 单封正文最高 1024 B（含 JSON 转义与元数据最坏约 2.4 KiB），每轮 3 封留足 12 KiB 缓冲。
+    constexpr size_t kPullResponseLimit = 12288;
     constexpr size_t kAckResponseLimit = 512;
-    constexpr uint8_t kBatchCapacity = 5;
+    constexpr uint8_t kBatchCapacity = 3;
 
     struct HandoffBuffer
     {
@@ -48,9 +50,12 @@ namespace
             if (!parse_scratch_)
                 parse_scratch_ = static_cast<SysMailboxIncomingMessage *>(heap_caps_calloc(
                     1, sizeof(SysMailboxIncomingMessage), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-            if (!handoff_ || !parse_scratch_)
+            if (!dispatch_scratch_)
+                dispatch_scratch_ = static_cast<SysMailboxIncomingMessage *>(heap_caps_calloc(
+                    1, sizeof(SysMailboxIncomingMessage), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (!handoff_ || !parse_scratch_ || !dispatch_scratch_)
                 Serial.printf("[设备收件] %s无法在 PSRAM 建立交接区。\n", Label());
-            return handoff_ != nullptr && parse_scratch_ != nullptr;
+            return handoff_ != nullptr && parse_scratch_ != nullptr && dispatch_scratch_ != nullptr;
         }
 
         NetTaskExecutionResult Execute(const NetTaskContext &context)
@@ -92,8 +97,8 @@ namespace
             if (!context.CanStart(1500))
                 return {NetTaskDisposition::Retry, 60};
             const char *path = mailbox_ == SysMailboxKind::Broadcast
-                ? "/api/v1/device/mailbox?limit=5&mailbox=broadcast"
-                : "/api/v1/device/mailbox?limit=5&mailbox=private";
+                ? "/api/v1/device/mailbox?limit=3&mailbox=broadcast"
+                : "/api/v1/device/mailbox?limit=3&mailbox=private";
             NetHttpResponse response;
             const NetHttpResult transport = NetAuthSession_GetJson(path, context, kPullResponseLimit, response);
             if (transport != NetHttpResult::Ok)
@@ -109,12 +114,12 @@ namespace
                 return {NetTaskDisposition::Retry, 300};
             }
 
-            JsonDocument document;
+            JsonDocument document(SysPsramJsonAllocator::Instance());
             const DeserializationError error = deserializeJson(document, response.body);
             const JsonArrayConst items = document["items"].as<JsonArrayConst>();
             const char *cursor_key = mailbox_ == SysMailboxKind::Broadcast
                 ? "broadcast_acknowledged_sequence" : "private_acknowledged_sequence";
-            if (error || items.isNull() || items.size() > kBatchCapacity ||
+            if (error || document.overflowed() || items.isNull() || items.size() > kBatchCapacity ||
                 !document[cursor_key].is<uint64_t>() ||
                 (mailbox_ == SysMailboxKind::Broadcast && !document["broadcast_subscribed"].is<bool>()))
             {
@@ -192,10 +197,11 @@ namespace
                 cursor_failure_reported_ = false;
             }
 
-            SysMailboxIncomingMessage message;
-            while (Peek(message))
+            if (!dispatch_scratch_)
+                return;
+            while (Peek(*dispatch_scratch_))
             {
-                const SysMailboxAcceptResult result = SysMailbox_Accept(message);
+                const SysMailboxAcceptResult result = SysMailbox_Accept(*dispatch_scratch_);
                 if (result == SysMailboxAcceptResult::Accepted || result == SysMailboxAcceptResult::AlreadyAccepted)
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -245,15 +251,13 @@ namespace
             const char *message_id = object["id"] | "";
             const char *sender = object["sender_account_id"] | "";
             const bool system_sender = object["sender_account_id"].isNull();
-            const char *content = object["content"] | "";
+            const char *sender_alias = object["sender_alias"] | "";
             const char *type = object["type"] | "";
-            uint16_t color = 0x07FF;
-            const bool color_valid = SysProtocol_ParseColor(object["font_color"] | "", color);
             if (strcmp(object["mailbox"] | "", ApiKind()) != 0 ||
                 !object["sequence"].is<uint64_t>() || object["sequence"].as<uint64_t>() == 0 ||
-                strlen(message_id) != 36 || (!system_sender && strlen(sender) != 36) ||
-                strlen(content) == 0 || strlen(content) > SYS_MAILBOX_CONTENT_MAX || !color_valid)
+                strlen(message_id) != 36 || (!system_sender && strlen(sender) != 36))
                 return false;
+
             if (strcmp(type, "instant_text") == 0)
                 message.type = SysMailboxMessageType::InstantText;
             else if (strcmp(type, "scheduled_text") == 0 && object["trigger_epoch"].is<int64_t>())
@@ -265,21 +269,38 @@ namespace
             }
             else
                 return false;
+
+            // 直接复用统一指令内容解析器，确保与 BLE LIB/PUSH 校验规则完全一致。
+            PrescriptContent decoded;
+            if (!SysPrescript::DecodeNewContent(object, false, decoded).ok())
+                return false;
+            const size_t text_len = strlen(decoded.text.c_str());
+            if (text_len == 0 || text_len > SYS_MAILBOX_CONTENT_MAX)
+                return false;
+            if ((decoded.flags & PRESCRIPT_HAS_TITLE) && strlen(decoded.title.c_str()) > SYS_MAILBOX_TITLE_MAX)
+                return false;
+
             message.mailbox = mailbox_;
             message.sequence = object["sequence"].as<uint64_t>();
-            message.font_color = color;
+            message.color = decoded.color;
+            message.audio = decoded.audio;
+            message.flags = decoded.flags;
             strlcpy(message.message_id, message_id, sizeof(message.message_id));
             // 现有公开发送者字段保存账号 UUID；无发送账号的管理员消息统一标作 SYSTEM。
             strlcpy(message.sender_public_id, system_sender ? "SYSTEM" : sender, sizeof(message.sender_public_id));
-            strlcpy(message.content, content, sizeof(message.content));
+            if (sender_alias[0] != '\0')
+                strlcpy(message.sender_alias, sender_alias, sizeof(message.sender_alias));
+            if (decoded.flags & PRESCRIPT_HAS_TITLE)
+                strlcpy(message.title, decoded.title.c_str(), sizeof(message.title));
+            strlcpy(message.text, decoded.text.c_str(), sizeof(message.text));
             return true;
         }
 
         const SysMailboxKind mailbox_;
         HandoffBuffer *handoff_ = nullptr;
-        // 仅由 Core 0 校验响应时复用；主循环只读取已发布的 handoff_，不接触此临时区。
-        // 避免约半 KiB 正文对象驻留在整个 Execute 调用的任务栈，叠加 HTTPS 调用链。
+        // parse_scratch_ 仅由 Core 0 校验响应时复用；dispatch_scratch_ 仅由 Core 1 主循环落盘时复用。
         SysMailboxIncomingMessage *parse_scratch_ = nullptr;
+        SysMailboxIncomingMessage *dispatch_scratch_ = nullptr;
         std::mutex mutex_;
         uint32_t next_retry_ms_ = 0;
         bool cursor_failure_reported_ = false;

@@ -8,7 +8,9 @@
 */
 #include "sys/app_base.h"
 
+#include <esp_heap_caps.h>
 #include <math.h>
+#include <new>
 
 #include "apps/app_sea.h"
 #include "hal/hal.h"
@@ -152,7 +154,15 @@ namespace
 class AppSea : public AppBase
 {
 private:
-    UIFluidSurface fluid_;
+    // 海面流体、叙事排版和解码器合计约 11.4 KiB；仅在进入海页面时按需在 PSRAM 创建，退出即释放。
+    struct SeaRuntime
+    {
+        UIFluidSurface fluid;
+        UIPrescript::TextLayout narrative_layout;
+        UIPrescript::DecodeOverlayAnimator narrative_animator;
+    };
+
+    SeaRuntime *runtime_ = nullptr;
     SysPose::MahonySolver pose_solver_;
     float imu_sample_hz_ = DEFAULT_IMU_SAMPLE_HZ;
     uint32_t last_motion_sequence_ = 0;
@@ -174,8 +184,6 @@ private:
     uint32_t lightning_seed_ = 0;
     uint8_t lightning_stage_ = 0;
     float lightning_flash_ = 0.0f;
-    UIPrescript::TextLayout narrative_layout_;
-    UIPrescript::DecodeOverlayAnimator narrative_animator_;
     int narrative_scene_index_ = -1;
     size_t narrative_paragraph_index_ = 0;
     size_t narrative_line_index_ = 0;
@@ -183,6 +191,27 @@ private:
     int narrative_page_line_count_ = 0;
     uint32_t narrative_last_glitch_ms_ = 0;
     bool narrative_available_ = false;
+
+    bool ensureRuntime()
+    {
+        if (runtime_)
+            return true;
+        void *mem = heap_caps_malloc_prefer(
+            sizeof(SeaRuntime), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+        if (!mem)
+            return false;
+        runtime_ = new (mem) SeaRuntime();
+        return true;
+    }
+
+    void releaseRuntime()
+    {
+        if (!runtime_)
+            return;
+        runtime_->~SeaRuntime();
+        heap_caps_free(runtime_);
+        runtime_ = nullptr;
+    }
 
     void notifyRainAudio(bool active)
     {
@@ -229,16 +258,16 @@ private:
      */
     bool beginNarrativePage()
     {
-        if (narrative_page_first_line_ < 0 ||
-            narrative_page_first_line_ >= narrative_layout_.actualLines)
+        if (!runtime_ || narrative_page_first_line_ < 0 ||
+            narrative_page_first_line_ >= runtime_->narrative_layout.actualLines)
             return false;
 
         narrative_page_line_count_ = min(UIPrescript::DecodeOverlayAnimator::MaxPageLines,
-                                         narrative_layout_.actualLines - narrative_page_first_line_);
-        narrative_animator_.begin(narrative_layout_, narrative_page_first_line_,
-                                  narrative_page_line_count_, sysConfig.decode_anim_style, millis());
+                                         runtime_->narrative_layout.actualLines - narrative_page_first_line_);
+        runtime_->narrative_animator.begin(runtime_->narrative_layout, narrative_page_first_line_,
+                                           narrative_page_line_count_, sysConfig.decode_anim_style, millis());
         narrative_last_glitch_ms_ = 0;
-        return narrative_animator_.isActive();
+        return runtime_->narrative_animator.isActive();
     }
 
     /**
@@ -249,12 +278,12 @@ private:
     {
         const SysNarrativeParagraph *paragraph = currentNarrativeParagraph();
         const SysNarrativeLine *line = currentNarrativeLine();
-        if (!paragraph || !line)
+        if (!runtime_ || !paragraph || !line)
             return false;
 
         UIPrescript::PrepareLayoutFromRule(line->text.c_str(), appManager.getLanguage(),
-                                           paragraph->color, narrative_layout_);
-        if (narrative_layout_.actualLines <= 0)
+                                           paragraph->color, runtime_->narrative_layout);
+        if (runtime_->narrative_layout.actualLines <= 0)
             return false;
 
         narrative_page_first_line_ = 0;
@@ -295,14 +324,17 @@ private:
             return;
         }
 
-        if (narrative_animator_.isRunning())
+        if (!runtime_)
+            return;
+
+        if (runtime_->narrative_animator.isRunning())
         {
-            narrative_animator_.finishImmediately();
+            runtime_->narrative_animator.finishImmediately();
             return;
         }
 
         const int nextPageFirstLine = narrative_page_first_line_ + narrative_page_line_count_;
-        if (nextPageFirstLine < narrative_layout_.actualLines)
+        if (nextPageFirstLine < runtime_->narrative_layout.actualLines)
         {
             narrative_page_first_line_ = nextPageFirstLine;
             beginNarrativePage();
@@ -503,15 +535,16 @@ private:
      */
     void drawForegroundOverlay()
     {
-        if (narrative_available_)
-            narrative_animator_.drawOverlay();
+        if (runtime_ && narrative_available_)
+            runtime_->narrative_animator.drawOverlay();
     }
 
     /** 清空并按固定图层顺序绘制一帧，整帧最后只推屏一次。 */
     void drawFrame()
     {
         HAL_Sprite_Clear();
-        fluid_.draw();
+        if (runtime_)
+            runtime_->fluid.draw();
         drawForegroundOverlay();
         HAL_Screen_Update();
     }
@@ -526,7 +559,8 @@ public:
                              ? (float)motion_config.output_rate_hz
                              : DEFAULT_IMU_SAMPLE_HZ;
         pose_solver_.Begin(imu_sample_hz_);
-        fluid_.reset(HAL_Get_Screen_Width(), HAL_Get_Screen_Height());
+        if (ensureRuntime())
+            runtime_->fluid.reset(HAL_Get_Screen_Width(), HAL_Get_Screen_Height());
         UIPrescript::InitGlitchPool();
         last_motion_sequence_ = 0;
         last_motion_timestamp_us_ = 0;
@@ -599,12 +633,14 @@ public:
 
     void onLoop() override
     {
+        if (!runtime_)
+            return;
         updateMotionInput();
         updateWeather();
 
         const uint32_t now = millis();
-        const bool narrativeFrameChanged = narrative_available_ && narrative_animator_.update(now);
-        if (narrativeFrameChanged && narrative_animator_.isRunning() &&
+        const bool narrativeFrameChanged = narrative_available_ && runtime_->narrative_animator.update(now);
+        if (narrativeFrameChanged && runtime_->narrative_animator.isRunning() &&
             now - narrative_last_glitch_ms_ >= 90)
         {
             // 复用现有故障短音/轻触反馈；它走 SFX 队列，不会替换未来由句子 audio 绑定的 WAV。
@@ -616,7 +652,7 @@ public:
         {
             const float dt_seconds = (float)(now - last_physics_ms_) / 1000.0f;
             last_physics_ms_ = now;
-            fluid_.update(dt_seconds, buildFluidFrameInput());
+            runtime_->fluid.update(dt_seconds, buildFluidFrameInput());
         }
 
         // 物理以约 60Hz 推进，整屏旋转/QSPI 刷新锁定约 30FPS，兼顾波动连续性和 TE 等待成本。
@@ -628,6 +664,7 @@ public:
     {
         notifyRainAudio(false);
         notifyNarrativeAudio("");
+        releaseRuntime();
     }
 
     // Sea 页面不把实体旋钮或全局摇动滚动映射为业务操作，避免倾斜观看时误改状态。

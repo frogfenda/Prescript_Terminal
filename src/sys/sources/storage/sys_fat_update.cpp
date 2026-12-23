@@ -12,6 +12,7 @@
 
 #include <LittleFS.h>
 #include <Update.h>
+#include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 
@@ -21,7 +22,6 @@ namespace
 {
     constexpr const char *LITTLEFS_PARTITION_LABEL = "spiffs";
     constexpr size_t IO_BUFFER_SIZE = 4096;
-    uint8_t s_ioBuffer[IO_BUFFER_SIZE];
     bool s_updateUiReady = false;
 
     fs::FS &FatFs()
@@ -358,6 +358,17 @@ namespace
             return false;
         }
 
+        // 仅在离线更新烧录期间按需申请 4 KiB 传输缓冲，结束后立即释放，避免常驻内部 DRAM。
+        uint8_t *ioBuffer = static_cast<uint8_t *>(
+            heap_caps_malloc_prefer(IO_BUFFER_SIZE, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+        if (!ioBuffer)
+        {
+            Serial.printf("[FATFS][UPDATE] 申请更新缓冲失败：%s。\n", image.path.c_str());
+            Update.abort();
+            file.close();
+            return false;
+        }
+
         drawProgress(label, image.path, 0, image.size, stage, stageCount, true);
         Serial.printf("[FATFS][UPDATE] %s：0%% (0/%u bytes)。\n",
                       leafName(image.path).c_str(), static_cast<unsigned>(image.size));
@@ -366,11 +377,11 @@ namespace
         while (written < image.size)
         {
             const size_t remaining = image.size - written;
-            const size_t wanted = std::min(remaining, sizeof(s_ioBuffer));
-            const size_t readBytes = file.read(s_ioBuffer, wanted);
+            const size_t wanted = std::min(remaining, IO_BUFFER_SIZE);
+            const size_t readBytes = file.read(ioBuffer, wanted);
             if (readBytes == 0)
                 break;
-            const size_t writeBytes = Update.write(s_ioBuffer, readBytes);
+            const size_t writeBytes = Update.write(ioBuffer, readBytes);
             if (writeBytes != readBytes)
                 break;
             written += writeBytes;
@@ -385,6 +396,7 @@ namespace
             }
             delay(1);
         }
+        heap_caps_free(ioBuffer);
         file.close();
 
         if (written != image.size)
@@ -515,18 +527,29 @@ namespace
             return false;
         }
 
+        uint8_t *ioBuffer = static_cast<uint8_t *>(
+            heap_caps_malloc_prefer(IO_BUFFER_SIZE, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+        if (!ioBuffer)
+        {
+            target.close();
+            source.close();
+            (void)FatFs().remove(targetPath.c_str());
+            return false;
+        }
+
         bool ok = true;
         while (source.available())
         {
-            const size_t readBytes = source.read(s_ioBuffer, sizeof(s_ioBuffer));
+            const size_t readBytes = source.read(ioBuffer, IO_BUFFER_SIZE);
             if (readBytes == 0)
                 break;
-            if (target.write(s_ioBuffer, readBytes) != readBytes)
+            if (target.write(ioBuffer, readBytes) != readBytes)
             {
                 ok = false;
                 break;
             }
         }
+        heap_caps_free(ioBuffer);
         target.flush();
         target.close();
         source.close();

@@ -12,6 +12,8 @@
 #include "ui/ui_prescript_decoder.h"
 #include "ui/ui_frame.h"
 #include "lang/ui_strings.h"
+#include <esp_heap_caps.h>
+#include <new>
 
 /*
 【模块职责】指令应用状态机。
@@ -69,8 +71,30 @@ private:
     uint32_t m_last_chaos_sound_ms = 0;
     uint32_t m_next_chaos_sound_delay_ms = 0;
     int m_scroll_offset = 0;
-    UIPrescript::TextLayout m_layout;
+    // TextLayout 约 5.3 KiB，仅进入指令页时在 PSRAM 按需创建、退出即释放。
+    UIPrescript::TextLayout *m_layout = nullptr;
     AudioHandle m_audio_handle = AUDIO_HANDLE_INVALID;
+
+    bool ensureLayout()
+    {
+        if (m_layout)
+            return true;
+        void *mem = heap_caps_malloc_prefer(
+            sizeof(UIPrescript::TextLayout), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+        if (!mem)
+            return false;
+        m_layout = new (mem) UIPrescript::TextLayout();
+        return true;
+    }
+
+    void releaseLayout()
+    {
+        if (!m_layout)
+            return;
+        m_layout->~TextLayout();
+        heap_caps_free(m_layout);
+        m_layout = nullptr;
+    }
 
     /** 只停止本 App 持有的实例，不能误伤海浪、对白或其他模块的并行声音。 */
     void stopOwnedAudio(uint16_t fadeMs = 0)
@@ -127,18 +151,23 @@ private:
      */
     void executeDecodeSequence()
     {
+        if (!ensureLayout())
+        {
+            m_state = S_ERROR;
+            return;
+        }
         const auto &res = SysReminder_Presented();
         SystemLang_t lang = appManager.getLanguage();
         // 特殊指令是特异点/人物链条自己的文本，不属于“致...”本地使用者投递。
         // 因此只有普通指令和 TXT/闹钟/日程等自定义指令会套用本地使用者 ID。
         String displayText = (res.flags & PRESCRIPT_APPLY_TARGET) ? SysPrescriptTarget_Apply(res.text.c_str()) : String(res.text.c_str());
 
-        UIPrescript::PrepareLayoutFromRule(displayText.c_str(), lang, res.color, m_layout);
+        UIPrescript::PrepareLayoutFromRule(displayText.c_str(), lang, res.color, *m_layout);
         m_scroll_offset = 0;
 
         beginProcedureSound();
-        UIPrescript::PlayDecodeSequence(m_layout, sysConfig.decode_anim_style, PrescriptProcedureTick);
-        UIPrescript::DrawDoneFrame(m_layout, m_scroll_offset);
+        UIPrescript::PlayDecodeSequence(*m_layout, sysConfig.decode_anim_style, PrescriptProcedureTick);
+        UIPrescript::DrawDoneFrame(*m_layout, m_scroll_offset);
 
         playFinishFeedback(res);
         SysAutoPush_ResetTimer();
@@ -147,12 +176,14 @@ private:
     /** 绘制完成态，并保持滚动逻辑只依赖 UI 层给出的可见行数。 */
     void drawDoneFrame()
     {
-        UIPrescript::DrawDoneFrame(m_layout, m_scroll_offset);
+        if (m_layout)
+            UIPrescript::DrawDoneFrame(*m_layout, m_scroll_offset);
     }
 
 public:
     void onCreate() override
     {
+        ensureLayout();
         UIPrescript::InitGlitchPool();
         m_scroll_offset = 0;
         m_last_chaos_frame_ms = 0;
@@ -224,19 +255,20 @@ public:
     void onDestroy() override
     {
         stopOwnedAudio();
+        releaseLayout();
         g_prescript_needs_roll = true; // 退出时重置状态，保证下次手动进入能正常抽取。
     }
 
     void onKnob(int delta) override
     {
-        if (m_state != S_DONE)
+        if (m_state != S_DONE || !m_layout)
             return;
 
-        int max_vis = UIPrescript::MaxVisibleLines(m_layout.lang);
-        if (m_layout.actualLines <= max_vis)
+        int max_vis = UIPrescript::MaxVisibleLines(m_layout->lang);
+        if (m_layout->actualLines <= max_vis)
             return;
 
-        int max_offset = m_layout.actualLines - max_vis;
+        int max_offset = m_layout->actualLines - max_vis;
         int new_offset = m_scroll_offset + delta;
         if (new_offset < 0)
             new_offset = 0;

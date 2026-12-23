@@ -280,6 +280,7 @@ public:
     {
         // 长按返回或系统切页可能在演出中离开；这条路径也要补存一次，不能丢弃已抽出的统计。
         savePendingStats();
+        extraction_animation.Release();
     }
 
     void onKnob(int delta) override

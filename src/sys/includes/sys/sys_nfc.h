@@ -25,6 +25,9 @@ void SysNfc_StartEmulation();
 void SysNfc_StopEmulation();
 int SysNfc_GetEmulationRemainingSeconds();
 
+// 【接口说明】在主循环中消费 NFC 后台任务提交的读卡音震反馈，保持 Wire1 单写者约束。
+void SysNfc_Update();
+
 // 【接口说明】在系统待机前后协作暂停扫描，并通过 FM17550 Soft Power-down 关闭/恢复射频。
 void SysNfc_Sleep();
 void SysNfc_Wakeup();

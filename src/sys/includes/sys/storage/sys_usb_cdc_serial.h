@@ -17,8 +17,9 @@
 class BufferedUSBCDC final : public USBCDC
 {
 public:
-    // 8KB足以容纳开机阶段尚未打开CDC时的关键日志，并直接归还8KB常驻内部RAM。
+    // 8 KiB 环形缓冲优先放在 PSRAM，节省常驻内部 DRAM；PSRAM 不可用时自动退化到小容量内部兜底缓冲。
     static constexpr size_t TX_BUFFER_SIZE = 8192;
+    static constexpr size_t FALLBACK_TX_BUFFER_SIZE = 512;
 
     explicit BufferedUSBCDC(uint8_t interfaceNumber = 0);
 
@@ -36,11 +37,14 @@ public:
 
 private:
     bool ensureLock();
+    void ensureTxBufferLocked();
     void bufferLocked(const uint8_t *buffer, size_t size);
     void flushBufferedLocked();
 
     SemaphoreHandle_t bufferLock_ = nullptr;
-    uint8_t txBuffer_[TX_BUFFER_SIZE] = {};
+    uint8_t *txBuffer_ = nullptr;
+    size_t txCapacity_ = 0;
+    uint8_t fallbackTxBuffer_[FALLBACK_TX_BUFFER_SIZE] = {};
     size_t txHead_ = 0;
     size_t txTail_ = 0;
     size_t txCount_ = 0;
